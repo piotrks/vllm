@@ -3085,3 +3085,42 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+
+
+@requires_qsa_kernels
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("op", ["compress", "store"])
+def test_qsa_kernels_do_not_recompile_per_row_count(op: str) -> None:
+    """Prefill chunks and decode batches of any row count share the variant
+    the first launch compiles."""
+
+    def compress(rows: int) -> None:
+        qsa_ops.qsa_compress_groups_with_ratio(
+            torch.randn(rows, 1, 64, device="cuda", dtype=torch.bfloat16),
+            torch.zeros(rows, 1, 3, device="cuda", dtype=torch.int64),
+            torch.zeros(1, 4, 1, 64, device="cuda", dtype=torch.bfloat16),
+            torch.zeros(1, 1, device="cuda", dtype=torch.int32),
+            torch.zeros(rows, device="cuda", dtype=torch.int32),
+            torch.tensor([0, rows], device="cuda", dtype=torch.int32),
+            torch.arange(rows, device="cuda"),
+            torch.arange(rows, device="cuda"),
+            compress_ratio=4,
+        )
+
+    def store(rows: int) -> None:
+        qsa_ops.qsa_store_cache_rows(
+            torch.zeros(64, 16, 1, 64, device="cuda", dtype=torch.bfloat16),
+            torch.arange(rows, device="cuda"),
+            torch.randn(rows, 64, device="cuda", dtype=torch.bfloat16),
+        )
+
+    kernel, launch = {
+        "compress": (qsa_ops._compress_qsa_groups_kernel, compress),
+        "store": (qsa_ops._store_qsa_rows_kernel, store),
+    }[op]
+    variants = kernel.device_caches[torch.accelerator.current_device_index()][0]
+    launch(15)
+    compiled = len(variants)
+    for rows in (3, 1024):
+        launch(rows)
+        assert len(variants) == compiled, f"{op}: {rows} rows compiled a new variant"
