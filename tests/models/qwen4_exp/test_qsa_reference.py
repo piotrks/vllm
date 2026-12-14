@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.worker.gpu.model_states import mamba_hybrid
 from vllm.v1.worker.utils import clear_layer_kv_caches
 
 from ...utils import create_new_process_for_each_test
@@ -2327,3 +2328,38 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
                 rope_cache[block, position % 4, 0],
                 position_row(request, position).to("cuda"),
             )
+
+
+def _compile_variants(kernel, arg: str, values) -> set:
+    """Triton compiles one variant per (value == 1, value % 16 == 0) class of
+    an int arg it specializes on; none for a `do_not_specialize` arg."""
+    param = next(p for p in kernel.params if p.name == arg)
+    if param.do_not_specialize:
+        return {None}
+    return {(v == 1, v % 16 == 0) for v in values}
+
+
+@pytest.mark.parametrize(
+    ("kernel", "arg", "max_value"),
+    [
+        (qsa_ops._compress_qsa_groups_kernel, "num_rows", 5 * 3),
+        (qsa_ops._compress_qsa_groups_kernel, "num_requests", 5),
+        (mamba_hybrid._fill_num_accepted_kernel, "num_sampled", 3),
+    ],
+)
+def test_decode_batch_counts_share_one_compile(kernel, arg, max_value) -> None:
+    """max_num_seqs=5 with 2 MTP tokens: every decode batch size up to
+    max_num_seqs * (1 + 2) rows runs the one variant warmup compiles."""
+    assert len(_compile_variants(kernel, arg, range(1, max_value + 1))) == 1
+
+
+def test_decode_kernels_keep_other_specializations() -> None:
+    """Only the batch counts go unspecialized: strides and pointers still
+    specialize, so alignment-driven codegen is unchanged."""
+    kernel = qsa_ops._compress_qsa_groups_kernel
+    assert not next(
+        p for p in kernel.params if p.name == "stride_raw_row"
+    ).do_not_specialize
+    assert not next(
+        p for p in kernel.params if p.name == "raw_keys_ptr"
+    ).do_not_specialize

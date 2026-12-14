@@ -391,7 +391,7 @@ def _store_qsa_rows_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows", "num_requests"])
 def _compress_qsa_groups_kernel(
     raw_keys_ptr,  # this step's raw key rows, straight from activations
     raw_positions_ptr,  # this step's per-token positions
