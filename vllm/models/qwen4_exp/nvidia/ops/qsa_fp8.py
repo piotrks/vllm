@@ -16,6 +16,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
     triton_scalar_specialization_rep,
 )
+from vllm.models.qwen4_exp.nvidia.ops.native_e4m3 import has_native_e4m3
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -576,11 +577,7 @@ def warmup_qsa_fp8_decode(
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
     is_fp8 = kv_cache.dtype == torch.uint8
     cache_dtype = (
-        (
-            torch.float8_e4m3fn
-            if current_platform.has_device_capability(89)
-            else torch.uint8
-        )
+        (torch.float8_e4m3fn if has_native_e4m3() else torch.uint8)
         if is_fp8
         else key_cache.dtype
     )

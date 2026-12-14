@@ -10,6 +10,7 @@ from vllm.models.qwen4_exp.common.qsa_indexer import (
     circular_qsa_slot_mapping,
     compressed_qsa_slot_mapping,
 )
+from vllm.models.qwen4_exp.nvidia.ops.native_e4m3 import has_native_e4m3
 from vllm.models.qwen4_exp.nvidia.ops.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
@@ -17,6 +18,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa import (
 from vllm.models.qwen4_exp.nvidia.ops.qsa_prepare import qsa_prepare
 from vllm.models.qwen4_exp.nvidia.qsa_indexer import apply_qsa_rope
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import HAS_TRITON
 
 requires_qsa_kernels = pytest.mark.skipif(
@@ -407,3 +409,23 @@ def test_qsa_fused_prepare_matches_unfused(
         torch.testing.assert_close(
             fused_compressed, unfused_compressed, rtol=RTOL, atol=ATOL
         )
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "expected"),
+    [
+        pytest.param({0: (8, 9), 1: (8, 6)}, False, id="sm86-rank-after-sm89-gpu0"),
+        pytest.param({0: (8, 6), 1: (8, 9)}, True, id="sm89-rank-after-sm86-gpu0"),
+    ],
+)
+def test_native_e4m3_follows_current_device(monkeypatch, capabilities, expected):
+    """On a mixed-GPU node each rank decides from its own GPU, not GPU 0."""
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 1)
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_device_capability",
+        classmethod(
+            lambda cls, device_id=0: DeviceCapability(*capabilities[device_id])
+        ),
+    )
+    assert has_native_e4m3() is expected
