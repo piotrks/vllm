@@ -1,10 +1,14 @@
 # Rig-only thin layer: stock vLLM release + the TASK-1 qwen4_exp QSA fp8 fix
-# + upstream PR #68819 (GPTQ MoE copy-skip, auto_gptq.py).
+# + upstream PR #68819 (GPTQ MoE copy-skip, auto_gptq.py)
+# + upstream PRs #66464/#66941 (PLE disk_offload batched O_DIRECT reads; needs
+# a rebuilt fs_io_C extension, compiled below with the image's g++).
 # This branch never goes upstream. Build with a minimal context (only the
 # committed files below, not the repo):
 #   git archive HEAD docker/Dockerfile.rig-qsa vllm/models/qwen4_exp/nvidia \
-#     vllm/model_executor/layers/quantization/auto_gptq.py | \
-#     docker build -f docker/Dockerfile.rig-qsa -t vllm-rig:v0.35.0-qsa-fp8 -
+#     vllm/model_executor/layers/quantization/auto_gptq.py \
+#     vllm/config/engram.py csrc/fs_io.cpp csrc/fs_io_spans.cpp \
+#     csrc/fs_io_spans.h | \
+#     docker build -f docker/Dockerfile.rig-qsa -t vllm-rig:v0.35.0-qsa-fp8-gptq-ple -
 ARG BASE=vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
 FROM ${BASE}
 
@@ -13,5 +17,12 @@ COPY vllm/models/qwen4_exp/nvidia/ops/native_e4m3.py \
      vllm/models/qwen4_exp/nvidia/ops/qsa.py \
      vllm/models/qwen4_exp/nvidia/ops/qsa_fp8.py \
      ${VLLM_DIR}/models/qwen4_exp/nvidia/ops/
-COPY vllm/models/qwen4_exp/nvidia/qsa.py ${VLLM_DIR}/models/qwen4_exp/nvidia/
+COPY vllm/models/qwen4_exp/nvidia/qsa.py vllm/models/qwen4_exp/nvidia/ngram_embedding.py \
+     vllm/models/qwen4_exp/nvidia/model_state.py ${VLLM_DIR}/models/qwen4_exp/nvidia/
 COPY vllm/model_executor/layers/quantization/auto_gptq.py ${VLLM_DIR}/model_executor/layers/quantization/
+COPY vllm/config/engram.py ${VLLM_DIR}/config/
+COPY csrc/fs_io.cpp csrc/fs_io_spans.cpp csrc/fs_io_spans.h /tmp/fs_io/
+RUN g++ -O2 -std=c++20 -shared -fPIC -DPy_LIMITED_API=0x030B0000 \
+      -I/usr/include/python3.14 /tmp/fs_io/fs_io.cpp /tmp/fs_io/fs_io_spans.cpp \
+      -o ${VLLM_DIR}/fs_io_C.abi3.so -lpthread \
+    && rm -rf /tmp/fs_io
