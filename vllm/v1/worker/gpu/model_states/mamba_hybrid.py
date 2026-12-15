@@ -501,7 +501,7 @@ def _scatter_num_accepted_kernel(
     tl.store(num_accepted_ptr + req_state_idx, tl.maximum(num_sampled, 1))
 
 
-@triton.jit(do_not_specialize=["num_sampled"])
+@triton.jit
 def _fill_num_accepted_kernel(
     idx_mapping_ptr,  # [num_reqs] batch_idx -> req_state_idx (-1 to skip)
     num_accepted_ptr,  # [max_num_reqs]

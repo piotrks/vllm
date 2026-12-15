@@ -354,7 +354,7 @@ def _qsa_merge_splitk_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _store_qsa_rows_kernel(
     cache_ptr,
     slots_ptr,
