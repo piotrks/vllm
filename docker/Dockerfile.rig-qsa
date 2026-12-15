@@ -53,3 +53,10 @@ RUN T=/usr/local/lib/python3.14/dist-packages/torch \
       -o ${VLLM_DIR}/_pinned_host_ar_C.abi3.so \
       -L$T/lib -ltorch -ltorch_cpu -ltorch_cuda -lc10 -lcudart \
     && rm -rf /tmp/phar
+
+# + batch balancing across pipeline stages, fused hyper-connection kernels on
+# SM8x (#71906, #72080) and local argmax for MTP drafts. Live image = this file:
+#   git archive HEAD docker/Dockerfile.rig-qsa vllm csrc | \
+#     docker build -f docker/Dockerfile.rig-qsa -t vllm-rig:v0.35.0-hc-argmax -
+COPY vllm/v1/core/sched/async_scheduler.py ${VLLM_DIR}/v1/core/sched/
+COPY vllm/models/qwen4_exp/nvidia ${VLLM_DIR}/models/qwen4_exp/nvidia
