@@ -7,6 +7,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+from .native_e4m3 import has_native_e4m3
 from .qsa_nvfp4 import _store_qat_row
 
 
@@ -690,7 +691,7 @@ def qsa_prepare(
         MAIN_HK=num_main_kv_heads,
         MAIN_D=main_head_dim,
         MAIN_NVFP4=main_nvfp4,
-        NATIVE_E4M3=current_platform.supports_fp8(),
+        NATIVE_E4M3=has_native_e4m3(),
         MAIN_PAGE_SIZE=main_kv_cache.shape[1],
         launch_pdl=use_pdl,
         num_warps=1,

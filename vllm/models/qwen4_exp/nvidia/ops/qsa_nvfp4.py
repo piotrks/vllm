@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.qwen4_exp.nvidia.ops.native_e4m3 import has_native_e4m3
 from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import _sigmoid_gate_mul_kernel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -115,7 +116,7 @@ def qsa_store_nvfp4_cache(
         cache.shape[0],
         PAGE_SIZE=cache.shape[1],
         HEAD_DIM=rows.shape[2],
-        NATIVE_E4M3=current_platform.supports_fp8(),
+        NATIVE_E4M3=has_native_e4m3(),
         num_warps=4,
     )
 
