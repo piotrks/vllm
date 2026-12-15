@@ -1003,3 +1003,81 @@ def test_pp_microbatch_cap_progress(unchunked: str | None):
         steps.append(scheduler.schedule().total_num_scheduled_tokens)
     assert sum(steps) == 400 and 0 not in steps
     assert not unchunked or steps == [400]
+
+
+def _run_pp_decodes(
+    pp_size: int, starts: list[int], max_tokens: int = 24
+) -> tuple[list, list[list[str]], list[dict[str, int]]]:
+    """Add one request per entry of `starts` at that engine step, run to the
+    end; return the requests, the request ids and the eligible step set by
+    `schedule()` for each step that scheduled any."""
+    scheduler = _create_async_pp_scheduler(0, pp_size=pp_size, num_blocks=100)
+    requests = create_requests(
+        num_requests=len(starts), num_tokens=8, max_tokens=max_tokens, ignore_eos=True
+    )
+    steps: list[list[str]] = []
+    eligible: list[dict[str, int]] = []
+    schedule = scheduler.schedule
+
+    def recording_schedule(*args, **kwargs) -> SchedulerOutput:
+        output = schedule(*args, **kwargs)
+        ids = list(output.num_scheduled_tokens)
+        steps.append(ids)
+        eligible.append(
+            {
+                i: scheduler.requests[i].next_decode_eligible_step
+                - scheduler.current_step
+                for i in ids
+            }
+        )
+        return output
+
+    scheduler.schedule = recording_schedule  # type: ignore[method-assign]
+
+    def add_requests(step: int, engine: PipelinedEngine):
+        for request, start in zip(requests, starts):
+            if start == step:
+                scheduler.add_request(request)
+
+    add_requests(0, None)  # type: ignore[arg-type]
+    PipelinedEngine(scheduler, queue_size=pp_size + 1).run(
+        before_step=lambda step, engine: step and add_requests(step, engine)
+    )
+    return requests, steps, eligible
+
+
+def test_pp_decodes_start_together_are_spread_evenly():
+    requests, steps, _ = _run_pp_decodes(2, [0, 0, 0, 0], max_tokens=30)
+
+    assert all(r.num_output_tokens == 30 for r in requests)
+    counts = [len(s) for s in steps]
+    # Past the prefill and ramp-up, every step carries 2 of the 4 decodes.
+    assert len(counts) >= 25
+    assert counts[6:-6] == [2] * len(counts[6:-6])
+
+
+def test_pp_decodes_3_1_become_2_2():
+    requests, steps, _ = _run_pp_decodes(2, [0, 0, 0, 1], max_tokens=30)
+
+    assert all(r.num_output_tokens == 30 for r in requests)
+    counts = [len(s) for s in steps]
+    assert counts[6:-6] == [2] * len(counts[6:-6])
+
+
+@pytest.mark.parametrize("starts", [[0, 0, 1, 1], [0, 0, 1]])
+def test_pp_balanced_decodes_are_not_delayed(starts: list[int]):
+    requests, _, eligible = _run_pp_decodes(2, starts)
+
+    assert all(r.num_output_tokens == 24 for r in requests)
+    # After the ramp-up, nobody is held back.
+    assert all(d == 2 for step in eligible[6:] for d in step.values())
+
+
+@pytest.mark.parametrize("pp_size,starts", [(2, [0]), (1, [0, 0, 0, 0])])
+def test_pp_balance_leaves_single_request_and_no_stagger_unchanged(
+    pp_size: int, starts: list[int]
+):
+    requests, _, eligible = _run_pp_decodes(pp_size, starts)
+
+    assert all(r.num_output_tokens == 24 for r in requests)
+    assert all(d == pp_size for step in eligible for d in step.values())
