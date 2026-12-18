@@ -52,7 +52,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.config_utils import (
-    get_quark_ocp_mx_group_size,
+    get_tp_shard_alignment,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
@@ -170,7 +170,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         if self.is_fused_shared_expert_enabled:
             self.replicate_shared_expert = False
         else:
-            shared_expert_group_size = get_quark_ocp_mx_group_size(
+            shared_expert_group_size = get_tp_shard_alignment(
                 quant_config,
                 f"{prefix}.shared_expert.down_proj",
             )
