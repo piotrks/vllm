@@ -188,10 +188,16 @@ def test_bf16_routed_experts_stay_unquantized(monkeypatch):
     assert method == ("unquantized", layer.moe_config)
 
 
-def _new_layer(method, in_f, out_sizes, **kw):
+def _new_layer(method, in_f, out_sizes, full_in=None, full_out=None, rank=0, size=1):
     layer = torch.nn.Module()
+    layer.tp_rank, layer.tp_size = rank, size  # as LinearBase sets them
     method.create_weights(
-        layer, in_f, out_sizes, in_f, sum(out_sizes), torch.float16, **kw
+        layer,
+        in_f,
+        out_sizes,
+        full_in or in_f,
+        full_out or sum(out_sizes),
+        torch.float16,
     )
     return layer
 
@@ -226,10 +232,106 @@ def test_merged_parts_follow_shard_order_with_own_scales():
     assert not hasattr(layer, "trellis")
 
 
-def test_tensor_parallel_not_supported():
+def _numbered(in_f, out_f, k=1):
+    """Checkpoint tensors whose every element is distinct."""
+    trellis = torch.arange(in_f * out_f * k // 16, dtype=torch.int32) % 30000
+    return {
+        "trellis": trellis.to(torch.int16).view(in_f // 16, out_f // 16, 16 * k),
+        "suh": torch.arange(in_f, dtype=torch.float16),
+        "svh": torch.arange(out_f, dtype=torch.float16),
+        "mul1": torch.tensor(1, dtype=torch.int32),
+    }
+
+
+def _loaded_parts(method, layer, shards):
+    for sid, tensors in shards:
+        _load(layer, sid, tensors)
+    method.process_weights_after_loading(layer)
+    return layer.exl3_parts
+
+
+def test_column_parallel_rank_keeps_its_output_blocks():
     method = Exl3LinearMethod(make_config())
-    with pytest.raises(NotImplementedError):
-        method.create_weights(torch.nn.Module(), 16, [64], 32, 64, torch.float16)
+    full = _numbered(128, 512)
+    layer = _new_layer(method, 128, [256], full_out=512, rank=1, size=2)
+
+    (part,) = _loaded_parts(method, layer, [(None, full)])
+
+    assert torch.equal(part.trellis.cpu(), full["trellis"][:, 16:32])
+    assert torch.equal(part.svh.cpu(), torch.arange(256, 512, dtype=torch.float16))
+    assert torch.equal(part.suh.cpu(), full["suh"])
+
+
+def test_row_parallel_rank_keeps_its_input_blocks():
+    method = Exl3LinearMethod(make_config())
+    full = _numbered(512, 128)
+    layer = _new_layer(method, 256, [128], full_in=512, rank=1, size=2)
+
+    (part,) = _loaded_parts(method, layer, [(None, full)])
+
+    assert torch.equal(part.trellis.cpu(), full["trellis"][16:32])
+    assert torch.equal(part.suh.cpu(), torch.arange(256, 512, dtype=torch.float16))
+    assert torch.equal(part.svh.cpu(), full["svh"])
+
+
+def test_fused_checkpoint_tensor_keeps_each_sub_shard_slice():
+    # GDN in_proj_qkv -> in_proj_qkvz shards (0, 1, 2): q 256, k 256, v 512.
+    method = Exl3LinearMethod(make_config())
+    full = _numbered(128, 1024)
+    layer = _new_layer(method, 128, [128, 128, 256], full_out=1024, rank=1, size=2)
+
+    (part,) = _loaded_parts(method, layer, [((0, 1, 2), full)])
+
+    cols = [*range(128, 256), *range(384, 512), *range(768, 1024)]
+    assert torch.equal(part.svh.cpu(), torch.tensor(cols, dtype=torch.float16))
+    tiles = [*range(8, 16), *range(24, 32), *range(48, 64)]
+    assert torch.equal(part.trellis.cpu(), full["trellis"][:, tiles])
+
+
+def test_replicated_kv_and_indexer_shards_follow_their_owner_rank():
+    # TP 4, 2 KV heads, plus the replicated indexer in shard 3.
+    method = Exl3LinearMethod(make_config())
+    q, kv, index = _numbered(128, 512), _numbered(128, 256), _numbered(128, 128)
+    layer = _new_layer(method, 128, [128] * 4, full_out=2048, rank=2, size=4)
+    shards = [("q", q), ("k", kv), ("v", kv), (3, index)]
+
+    parts = _loaded_parts(method, layer, shards)
+
+    svh = [p.svh.cpu() for p in parts]
+    assert torch.equal(svh[0], torch.arange(256, 384, dtype=torch.float16))
+    assert torch.equal(svh[1], torch.arange(128, 256, dtype=torch.float16))
+    assert torch.equal(svh[3], index["svh"])
+
+
+@pytest.mark.parametrize(
+    "in_local, out_local, full_in, full_out",
+    [(2560, [320, 320], 2560, 1280), (320, [2560], 640, 2560)],
+)
+def test_shard_off_hadamard_blocks_raises_at_load(
+    in_local, out_local, full_in, full_out
+):
+    # qfn shared expert at TP 2: 640 / 2 = 320 cuts a 128-wide block.
+    method = Exl3LinearMethod(make_config())
+
+    with pytest.raises(NotImplementedError, match="multiples of 128"):
+        _new_layer(method, in_local, out_local, full_in, full_out, rank=0, size=2)
+
+
+def test_misaligned_exl3_shared_expert_is_replicated_under_ep():
+    from vllm.model_executor.layers.quantization.utils.config_utils import (
+        get_tp_shard_alignment,
+    )
+    from vllm.model_executor.models.qwen3_next import (
+        _should_replicate_misaligned_shared_expert,
+    )
+
+    cfg = make_config()
+    down = LM + "model.layers.0.mlp.shared_expert.down_proj"
+
+    alignment = get_tp_shard_alignment(cfg, down)
+
+    assert _should_replicate_misaligned_shared_expert(640, 2, alignment, True, False)
+    assert get_tp_shard_alignment(cfg, LM + "model.layers.9.mlp.gate") is None
 
 
 def test_apply_runs_each_part_and_concatenates(monkeypatch):
@@ -273,6 +375,7 @@ def test_lm_head_trellis_is_reconstructed_to_bf16_weight(monkeypatch):
     method = Exl3LMHeadMethod()
     assert isinstance(method, UnquantizedEmbeddingMethod)
     layer = torch.nn.Module()
+    layer.shard_indices = _vocab(0, out_f)
     method.create_weights(layer, in_f, [out_f], in_f, out_f, torch.bfloat16)
     assert layer.weight.numel() == 0  # filled at load, not expected from the ckpt
     _load(layer, None, _shard_tensors(in_f, out_f, k, 1))
@@ -282,6 +385,38 @@ def test_lm_head_trellis_is_reconstructed_to_bf16_weight(monkeypatch):
     assert layer.weight.shape == (out_f, in_f)
     assert torch.equal(layer.weight, expected)
     assert not hasattr(layer, "trellis")
+
+
+def _vocab(start, end):
+    return types.SimpleNamespace(org_vocab_start_index=start, org_vocab_end_index=end)
+
+
+def test_lm_head_rank_reconstructs_only_its_vocab_rows(monkeypatch):
+    # Vocab 384 over TP 2, 192 rows each (+8 padding): rank 1 owns 192..383.
+    calls = []
+
+    def reconstruct_had_slice(w, trellis, suh, svh, K, mcg, mul1, n_offset):
+        calls.append((tuple(w.shape), tuple(svh.shape), n_offset))
+        w.copy_(torch.arange(n_offset, n_offset + w.shape[1]).expand_as(w))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "exllamav3_ext",
+        types.SimpleNamespace(reconstruct_had_slice=reconstruct_had_slice),
+    )
+    method = Exl3LMHeadMethod()
+    layer = torch.nn.Module()
+    layer.shard_indices = _vocab(192, 384)
+    method.create_weights(layer, 128, [200], 128, 400, torch.bfloat16)
+    _load(layer, None, _shard_tensors(128, 384, 4, 1))
+
+    method.process_weights_after_loading(layer)
+
+    assert calls == [((128, 256), (256,), 128)]
+    assert layer.weight.shape == (200, 128)
+    rows = torch.arange(192, 384, dtype=torch.bfloat16).unsqueeze(1).expand(-1, 128)
+    assert torch.equal(layer.weight[:192], rows)
+    assert not layer.weight[192:].any()
 
 
 def test_gemm_custom_op_has_fake_impl_for_torch_compile():

@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """EXL3 (trellis) quantization for dense linears, run by `exllamav3_ext`.
 
-Only SM86/89 with tensor_parallel_size == 1 and the mul1 codebook are supported.
+Only SM86/89 and the mul1 codebook are supported.
 A linear is EXL3 iff the checkpoint holds `<module>.trellis`. Each checkpoint
 tensor keeps its own suh/svh, so a merged layer runs one kernel call per shard.
+Tensor parallel slices whole 128-wide Hadamard blocks, as exllamav3's own TP:
+column shards take trellis columns + svh, row shards take trellis rows + suh.
 The lm_head is reconstructed to a bf16 weight at load, so it stays a plain head.
 """
 
@@ -39,6 +41,11 @@ from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custo
 
 _SHARD_ORDER = {"q": 0, "k": 1, "v": 2}
 _TENSORS = ("trellis", "suh", "svh", "mul1")
+_HAD_BLOCK = 128
+_TILE = 16
+# Per tensor: (dim, elements per index) on the input and the output side.
+_IN_DIM = {"trellis": (0, _TILE), "suh": (0, 1)}
+_OUT_DIM = {"trellis": (1, _TILE), "svh": (0, 1)}
 
 
 def _module_key(name: str) -> str:
@@ -50,12 +57,56 @@ def _module_key(name: str) -> str:
     return re.sub(r"^((model|language_model)\.)+", "", name)
 
 
-def _shard_order(shard_id) -> int:
+def _shard_indices(shard_id) -> list[int]:
     if shard_id is None:
-        return 0
+        return [0]
     if isinstance(shard_id, str):
-        return _SHARD_ORDER[shard_id]
-    return shard_id[0] if isinstance(shard_id, tuple) else shard_id
+        return [_SHARD_ORDER[shard_id]]
+    return list(shard_id) if isinstance(shard_id, tuple) else [shard_id]
+
+
+def _shard_order(shard_id) -> int:
+    return _shard_indices(shard_id)[0]
+
+
+def _rank_slice(
+    w: torch.Tensor, dim: int, unit: int, local_sizes: list[int], layer
+) -> torch.Tensor:
+    """This rank's part of `w` along `dim`, `w` being the full checkpoint tensor
+    of consecutive sub-shards whose local sizes are `local_sizes`.
+
+    A sub-shard is full / local times its local size; rank r owns slot
+    r * (full / local) // tp_size, which also covers replicated KV heads.
+    """
+    full, local = w.shape[dim] * unit, sum(local_sizes)
+    if full == local:
+        return w
+    if full % local:
+        raise ValueError(f"EXL3 tensor of size {full} has no shard of size {local}")
+    ratio = full // local
+    slot = layer.tp_rank * ratio // layer.tp_size
+    pieces, offset = [], 0
+    for size in local_sizes:
+        start = offset + slot * size
+        pieces.append(w.narrow(dim, start // unit, size // unit))
+        offset += size * ratio
+    return torch.cat(pieces, dim)
+
+
+def _check_tp_alignment(
+    input_size: int,
+    input_size_per_partition: int,
+    output_size: int,
+    output_partition_sizes: list[int],
+) -> None:
+    split = [] if input_size == input_size_per_partition else [input_size_per_partition]
+    if sum(output_partition_sizes) != output_size:
+        split += output_partition_sizes
+    if any(size % _HAD_BLOCK for size in split):
+        raise NotImplementedError(
+            f"EXL3 tensor parallel needs shards that are multiples of {_HAD_BLOCK}, "
+            f"got {split}"
+        )
 
 
 @dataclass
@@ -87,20 +138,29 @@ direct_register_custom_op("exl3_gemm", _exl3_gemm, fake_impl=_exl3_gemm_fake)
 exl3_gemm = eager_bypass_custom_op("exl3_gemm", _exl3_gemm)
 
 
-def _register_stash(layer: torch.nn.Module) -> None:
-    """Add empty params that collect the checkpoint tensors per shard id."""
+def _register_stash(layer: torch.nn.Module, tp_split: bool = False) -> None:
+    """Add empty params that collect the checkpoint tensors per shard id.
+
+    With `tp_split`, each tensor keeps only this rank's slice; the layer must
+    hold `exl3_input_size` and `exl3_output_sizes` (local sizes).
+    """
     for name in _TENSORS:
         param = Parameter(torch.empty(0), requires_grad=False)
         shards: dict = {}
 
-        def weight_loader(param, w, shard_id=None, shards=shards):
+        def weight_loader(param, w, shard_id=None, shards=shards, name=name):
+            if tp_split and name in _IN_DIM:
+                w = _rank_slice(w, *_IN_DIM[name], [layer.exl3_input_size], layer)
+            if tp_split and name in _OUT_DIM:
+                sizes = [layer.exl3_output_sizes[i] for i in _shard_indices(shard_id)]
+                w = _rank_slice(w, *_OUT_DIM[name], sizes, layer)
             shards[shard_id] = w
 
         set_weight_attrs(param, {"weight_loader": weight_loader, "shards": shards})
         layer.register_parameter(name, param)
 
 
-def _pop_parts(layer: torch.nn.Module, output_size: int) -> list[Exl3Part]:
+def _pop_parts(layer: torch.nn.Module) -> list[Exl3Part]:
     """Turn the stashed tensors into per-shard parts, ordered by shard id."""
     loaded = {n: getattr(layer, n).shards for n in _TENSORS}
 
@@ -117,8 +177,6 @@ def _pop_parts(layer: torch.nn.Module, output_size: int) -> list[Exl3Part]:
         )
         for sid in sorted(loaded["trellis"], key=_shard_order)
     ]
-    if sum(p.svh.numel() for p in parts) != output_size:
-        raise ValueError("EXL3 shard sizes do not match the layer output size")
     for n in _TENSORS:
         delattr(layer, n)
     return parts
@@ -168,6 +226,9 @@ class Exl3Config(QuantizationConfig):
             raise ValueError(f"EXL3: shards of {prefix} are only partly quantized")
         return all(found)
 
+    def tp_shard_alignment(self, layer_name: str) -> int | None:
+        return _HAD_BLOCK if self._is_quantized(layer_name) else None
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
@@ -203,15 +264,17 @@ class Exl3LinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ) -> None:
-        if input_size != input_size_per_partition or output_size != sum(
-            output_partition_sizes
-        ):
-            raise NotImplementedError("EXL3 supports tensor_parallel_size == 1 only")
-        layer.exl3_output_size = output_size
-        _register_stash(layer)
+        _check_tp_alignment(
+            input_size, input_size_per_partition, output_size, output_partition_sizes
+        )
+        layer.exl3_input_size = input_size_per_partition
+        layer.exl3_output_sizes = output_partition_sizes
+        _register_stash(layer, tp_split=True)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.exl3_parts = _pop_parts(layer, layer.exl3_output_size)
+        layer.exl3_parts = _pop_parts(layer)
+        if sum(p.svh.numel() for p in layer.exl3_parts) != sum(layer.exl3_output_sizes):
+            raise ValueError("EXL3 shard sizes do not match the layer output size")
 
     def apply(
         self,
@@ -230,7 +293,8 @@ class Exl3LinearMethod(LinearMethodBase):
 
 
 class Exl3LMHeadMethod(UnquantizedEmbeddingMethod):
-    """Loads `lm_head.trellis` and reconstructs it to a plain bf16 head weight."""
+    """Loads `lm_head.trellis` and reconstructs this rank's vocab rows to a
+    plain bf16 head weight (the Hadamard blocks that cover them, then a cut)."""
 
     def create_weights(
         self,
@@ -242,8 +306,6 @@ class Exl3LMHeadMethod(UnquantizedEmbeddingMethod):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ) -> None:
-        if input_size != input_size_per_partition:
-            raise NotImplementedError("EXL3 supports tensor_parallel_size == 1 only")
         # Empty until load: the checkpoint has no `lm_head.weight`.
         layer.register_parameter(
             "weight", Parameter(torch.empty(0, dtype=params_dtype), requires_grad=False)
@@ -254,16 +316,19 @@ class Exl3LMHeadMethod(UnquantizedEmbeddingMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         import exllamav3_ext as ext
 
-        (part,) = _pop_parts(layer, layer.exl3_output_size)
-        w = torch.empty(
-            part.suh.numel(),
-            part.svh.numel(),
-            dtype=torch.float16,
-            device=part.trellis.device,
-        )
+        (part,) = _pop_parts(layer)
+        vocab = layer.shard_indices
+        start, end = vocab.org_vocab_start_index, vocab.org_vocab_end_index
+        lo = start // _HAD_BLOCK * _HAD_BLOCK
+        hi = min(-(-end // _HAD_BLOCK) * _HAD_BLOCK, part.svh.numel())
+        dev = part.trellis.device
+        w = torch.empty(part.suh.numel(), hi - lo, dtype=torch.float16, device=dev)
         ext.reconstruct_had_slice(
-            w, part.trellis, part.suh, part.svh, part.K, False, True, 0
+            w, part.trellis, part.suh, part.svh[lo:], part.K, False, True, lo
         )
-        w = w.t().to(layer.weight.dtype, memory_format=torch.contiguous_format)
-        layer.weight = Parameter(w, requires_grad=False)
+        weight = torch.zeros(
+            layer.exl3_output_size, w.shape[0], dtype=layer.weight.dtype, device=dev
+        )
+        weight[: end - start] = w.t()[start - lo : end - lo]
+        layer.weight = Parameter(weight, requires_grad=False)
         super().process_weights_after_loading(layer)
