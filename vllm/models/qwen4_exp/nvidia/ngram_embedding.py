@@ -30,6 +30,7 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
     Qwen4ExpPLEEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
+    Qwen4ExpPLEExl3EmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
@@ -60,6 +61,7 @@ __all__ = [
     "Qwen4ExpPLEEmbedding",
     "Qwen4ExpPLEEmbeddingMethod",
     "Qwen4ExpPLEDiskOffloadEmbedding",
+    "Qwen4ExpPLEExl3EmbeddingMethod",
     "Qwen4ExpPLEFp8EmbeddingMethod",
     "Qwen4ExpPLEHostMemoryEmbedding",
     "Qwen4ExpPLEHostStagedEmbedding",
@@ -600,6 +602,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "UVA is unavailable; staging the CPU-offloaded PLE rows from host RAM."
             )
             embedding_cls = Qwen4ExpPLEHostMemoryEmbedding
+        if isinstance(embedding_quant_method, Qwen4ExpPLEExl3EmbeddingMethod) and (
+            not issubclass(embedding_cls, Qwen4ExpPLEHostStagedEmbedding)
+        ):
+            raise NotImplementedError(
+                "The EXL3 PLE table needs host staging: use --engram-config "
+                "disk_offload (or cpu_offload without UVA)"
+            )
         # Disk-offload state is loader-owned, and processed-weight loading cannot
         # materialize the ordinary attributes used by host staging.
         if embedding_cls in (
@@ -828,13 +837,22 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         nvfp4_method = (
             method if isinstance(method, Qwen4ExpPLENvFp4EmbeddingMethod) else None
         )
+        exl3 = isinstance(method, Qwen4ExpPLEExl3EmbeddingMethod)
+        # An EXL3 table is one trellis; its small buffers sit under the embedding.
+        exl3_names = {
+            "ngram_embedding.trellis": f"{shard_prefix}0.weight",
+            "ngram_embedding.layer_multipliers": "layer_multipliers",
+            "ngram_embedding.head_offsets": "ngram_heads_offsets",
+            "ngram_embedding.head_vocab_sizes": "ngram_heads_vocab_sizes",
+        }
+        split_parts = 1 if exl3 else self.split_ngram_parts
         # NVFP4 tables split their block scales into shards like the rows.
         shard_parameters = ("weight", "weight_scale") if nvfp4_method else ("weight",)
-        shard_size = (
-            embedding.org_vocab_size + self.split_ngram_parts - 1
-        ) // self.split_ngram_parts
+        shard_size = (embedding.org_vocab_size + split_parts - 1) // split_parts
 
         for name, loaded_weight in weights:
+            if exl3:
+                name = exl3_names.get(name, name)
             leaf_name = name.rsplit(".", 1)[-1]
             if leaf_name.startswith("hashstats_") or leaf_name == "token_lookup":
                 continue
@@ -845,6 +863,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"Shape mismatch for {name}: expected "
                         f"{tuple(buffer.shape)}, got {tuple(loaded_weight.shape)}"
                     )
+                if exl3 and not torch.equal(
+                    buffer, loaded_weight.to(device=buffer.device, dtype=buffer.dtype)
+                ):
+                    raise ValueError(
+                        f"EXL3 PLE buffer {name} differs from the hash layout "
+                        "this model computes"
+                    )
                 buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
                 loaded.add(name)
                 continue
@@ -854,10 +879,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     regular_weights.append((name, loaded_weight))
                     continue
                 shard_index = int(shard_text)
-                if shard_index >= self.split_ngram_parts:
+                if shard_index >= split_parts:
                     raise ValueError(
                         f"PLE embedding shard index {shard_index} exceeds "
-                        f"split_ngram_parts={self.split_ngram_parts}"
+                        f"split_ngram_parts={split_parts}"
                     )
                 checkpoint_start = shard_index * shard_size
                 expected_rows = max(
@@ -872,10 +897,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"{suffix}: expected {expected_shape}, got "
                         f"{tuple(loaded_weight.shape)}"
                     )
-                # A cast would silently reinterpret packed E2M1 bytes.
-                if nvfp4_method is not None and loaded_weight.dtype != parameter.dtype:
+                # A cast would silently reinterpret packed bytes.
+                if (
+                    nvfp4_method is not None or exl3
+                ) and loaded_weight.dtype != parameter.dtype:
                     raise ValueError(
-                        f"NVFP4 PLE shard {shard_index} {suffix} requires "
+                        f"Packed PLE shard {shard_index} {suffix} requires "
                         f"{parameter.dtype}, got {loaded_weight.dtype}"
                     )
                 if isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding):

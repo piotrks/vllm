@@ -10,6 +10,7 @@ Disk offload uses the same staging buffers for rows read from checkpoint files.
 from abc import abstractmethod
 
 import torch
+from torch import nn
 
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -17,6 +18,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from ..common.ngram_embedding import (
     Qwen4ExpPLEEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
+    Qwen4ExpPLEExl3EmbeddingMethod,
     Qwen4ExpPLENvFp4EmbeddingMethod,
 )
 
@@ -50,6 +52,7 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
         )
         # NVFP4 rows are packed E2M1 bytes plus a separate plane of block scales.
         self._nvfp4 = isinstance(embedding_method, Qwen4ExpPLENvFp4EmbeddingMethod)
+        self._exl3 = isinstance(embedding_method, Qwen4ExpPLEExl3EmbeddingMethod)
         device = torch.get_default_device()
         self._pin_memory = (
             device.type == "cuda" and current_platform.is_pin_memory_available()
@@ -75,6 +78,19 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
                 (*rows, embedding_dim), dtype=params_dtype, device=device
             )
             self._row_ids = torch.arange(rows[0] * rows[1], device=device)
+        if self._exl3:
+            # Each head's bias row, and the head of the i-th staged row.
+            self.head_bias = nn.Parameter(
+                torch.zeros(rows[1], embedding_dim, dtype=torch.half, device=device),
+                requires_grad=False,
+            )
+            self._output = torch.zeros(
+                (*rows, embedding_dim), dtype=torch.half, device=device
+            )
+            self._heads = (
+                torch.arange(rows[0] * rows[1], dtype=torch.int32, device=device)
+                % rows[1]
+            )
 
     def _copy(self, dst: torch.Tensor, src: torch.Tensor) -> None:
         if self._pin_memory:
@@ -98,8 +114,18 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
         raise NotImplementedError
 
     def staged_rows(self, num_tokens: int) -> torch.Tensor:
-        """Return this step's staged rows, decoded if they are NVFP4."""
+        """Return this step's staged rows, decoded if they are NVFP4 or EXL3."""
         weight, *scale = (staging[:num_tokens] for staging, _ in self._planes.values())
+        if self._exl3:
+            output = self._output[:num_tokens]
+            num_rows = weight.shape[0] * weight.shape[1]
+            self.embedding_method.decode_rows(
+                weight.flatten(0, 1),
+                self.head_bias,
+                self._heads[:num_rows],
+                output.flatten(0, 1),
+            )
+            return output.flatten(-2).to(self.params_dtype)
         if not self._nvfp4:
             return weight.flatten(-2)
         num_rows = weight.shape[0] * weight.shape[1]
