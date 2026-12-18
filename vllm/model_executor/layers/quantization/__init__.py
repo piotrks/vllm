@@ -26,6 +26,7 @@ QuantizationMethods = Literal[
     "auto_gptq",
     "gptq",
     "gptq_marlin",
+    "exl3",
     "awq_marlin",
     "humming",
     "compressed-tensors",
@@ -142,6 +143,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from .compressed_tensors.compressed_tensors import (
         CompressedTensorsConfig,
     )
+    from .exl3 import Exl3Config
     from .experts_int8 import ExpertsInt8Config
     from .fbgemm_fp8 import FBGEMMFp8Config
     from .fp8 import Fp8Config
@@ -175,6 +177,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "auto_gptq": AutoGPTQConfig,
         "gptq": AutoGPTQConfig,
         "gptq_marlin": AutoGPTQConfig,
+        "exl3": Exl3Config,
         "compressed-tensors": CompressedTensorsConfig,
         "experts_int8": ExpertsInt8Config,
         "quark": QuarkConfig,
