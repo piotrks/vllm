@@ -602,12 +602,18 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "UVA is unavailable; staging the CPU-offloaded PLE rows from host RAM."
             )
             embedding_cls = Qwen4ExpPLEHostMemoryEmbedding
+        # Decoding adds the head bias to unowned (zeroed) rows too, so ETP-split
+        # host rows would sum it once per rank; disk offload stages full rows.
         if isinstance(embedding_quant_method, Qwen4ExpPLEExl3EmbeddingMethod) and (
-            not issubclass(embedding_cls, Qwen4ExpPLEHostStagedEmbedding)
+            embedding_cls is not Qwen4ExpPLEDiskOffloadEmbedding
+            and not (
+                issubclass(embedding_cls, Qwen4ExpPLEHostStagedEmbedding)
+                and get_etp_group().world_size == 1
+            )
         ):
             raise NotImplementedError(
                 "The EXL3 PLE table needs host staging: use --engram-config "
-                "disk_offload (or cpu_offload without UVA)"
+                "disk_offload (or cpu_offload without UVA at TP 1)"
             )
         # Disk-offload state is loader-owned, and processed-weight loading cannot
         # materialize the ordinary attributes used by host staging.
