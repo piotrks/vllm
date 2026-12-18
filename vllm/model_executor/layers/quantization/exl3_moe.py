@@ -61,14 +61,15 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             local = layer._map_global_expert_id_to_local_expert_id(expert_id)
             if local == -1:
                 return False if return_success else None
-            tensor = weight_name.rsplit(".", 1)[-1]
-            layer.exl3_experts[local][_PROJ[shard_id], tensor] = loaded_weight
+            layer.exl3_experts[local][_PROJ[shard_id], param.exl3_tensor] = loaded_weight
             return True if return_success else None
 
         for prefix in ("w13", "w2"):
             for name in _TENSORS:
                 param = Parameter(torch.empty(0), requires_grad=False)
-                set_weight_attrs(param, {"weight_loader": weight_loader})
+                set_weight_attrs(
+                    param, {"weight_loader": weight_loader, "exl3_tensor": name}
+                )
                 layer.register_parameter(f"{prefix}_{name}", param)
 
     def get_fused_moe_quant_config(self, layer):

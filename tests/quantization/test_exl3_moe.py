@@ -76,7 +76,7 @@ def load(layer, global_id, proj, tensors):
             p.weight_loader(
                 param=p,
                 loaded_weight=w,
-                weight_name=f"experts.{global_id}.{proj}_proj.{name}",
+                weight_name=f"layers.0.mlp.experts.{group}_{name}",
                 shard_id=PROJ_SHARD[proj],
                 expert_id=global_id,
                 return_success=True,
