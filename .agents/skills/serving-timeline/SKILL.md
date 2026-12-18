@@ -1,6 +1,6 @@
 ---
 name: serving-timeline
-description: "Find what limits vLLM serving speed by drawing a timeline: what every GPU rank does, when, for how long and how often, over several engine steps and every request phase. Use when serving is slower than expected, when choosing what to optimize next, when comparing two setups step by step, or when GPUs wait on each other (TP/PP), on the CPU, or on KV transfers. Not for timing one kernel (kernel-microbenchmark) or one forward pass (model-microbenchmark)."
+description: "Find what limits vLLM serving speed by drawing a timeline: what every GPU rank does, when, for how long and how often, over several engine steps and every request phase. Use when serving is slower than expected, when choosing what to optimize next, when comparing two setups step by step, when long prompts or lost prefix cache delay the first token, or when GPUs wait on each other (TP/PP), on the CPU, or on KV transfers. Not for timing one kernel (kernel-microbenchmark) or one forward pass (model-microbenchmark)."
 ---
 
 # Serving Timeline
@@ -11,7 +11,34 @@ for whom, and speeding up work that nobody waits for changes nothing.
 Label every number you report: **measured** (name the trace and the number of
 steps), **estimated**, or **unknown**.
 
-## 1. Weight the phases
+## 1. Map the full cycle
+
+A GPU trace covers one hop of a request. Give every hop a time and a source, or
+mark it **unseen**:
+
+| hop | source | what hides there |
+|---|---|---|
+| client and network | the client's own clock | thinking tokens counted but not timed |
+| API server: render, tokenize, detokenize, stream | the AsyncLLM CPU trace | one busy CPU core |
+| scheduler (EngineCore process) | not in any torch trace: Nsight Systems with `VLLM_NVTX_SCOPES_FOR_PROFILING=1`, or a CPU sampler such as py-spy | gaps that look like GPU idle |
+| queue | `vllm:request_queue_time_seconds`, `vllm:num_requests_waiting_by_reason` | waiting for KV, not for compute |
+| KV lookup, load, store | bytes and seconds in the KV connector's metrics | stores nobody reads back, competition for PCIe |
+| GPU ranks | sections 3 to 5 | waits that look like work |
+| worker CPU and disk | runtime calls in the worker trace; page faults and disk reads of the host | a blocking sync, weights or tables read from disk |
+
+Then **reconcile**: over the same seconds, the client's tokens must match the change
+in `vllm:generation_tokens`, and tokens/s must match engine steps/s x running
+requests per step x tokens per request and step. Time from request start to last
+token, and read every field that streams text, reasoning included. Find the cause
+of a mismatch before you optimize anything.
+
+Record what the numbers depend on: KV cache size, GPU memory reserved but not
+allocated, GPU clocks and power limits, free host RAM, other load on the host. Two
+setups are comparable only when these match or the difference is stated.
+
+Done when every hop has a time or the word unseen, and the totals reconcile.
+
+## 2. Weight the phases
 
 Steady decode is only one phase. List every phase a request can pass through in
 this deployment: queue, prefix cache lookup, KV reload from an external tier,
@@ -30,7 +57,7 @@ costs them too.
 Done when every phase has a weight or is marked unknown, and you have named the
 ones the timeline will leave out.
 
-## 2. Capture each phase
+## 3. Capture each phase
 
 Use the torch profiler through `/start_profile` as described in
 `docs/contributing/profiling.md`.
@@ -44,9 +71,16 @@ Use the torch profiler through `/start_profile` as described in
 - Run the same load without the profiler and note its step time. The profiler
   stretches CPU work, and so the gaps, more than GPU work.
 
-Done when each phase has one trace per rank and a step time without the profiler.
+A trace holds a few seconds of steady load, so it misses rare stalls and the moments
+between phases. Run the real mix for minutes with `--enable-logging-iteration-details`
+and without the profiler: it logs the requests and tokens of every iteration, with
+its GPU time where available. Report median, p95 and the slowest iterations. A
+stall that returns needs its own capture.
 
-## 3. Draw the timeline
+Done when each phase has one trace per rank, a step time without the profiler, and
+the slowest iterations of a long run are explained or listed as unexplained.
+
+## 4. Draw the timeline
 
 ```bash
 python .agents/skills/serving-timeline/scripts/rank_timeline.py <trace_dir> --mermaid
@@ -62,6 +96,11 @@ It puts all ranks on one clock and splits each rank's step into three parts:
 - **blocked**: only kernels that wait for a peer run. NCCL receive and broadcast
   kernels spin, so GPU utilization and the profiler's totals count them as work.
 - **idle**: nothing runs. The CPU, the scheduler or a transfer is late.
+
+Below that split it prints the step interval per batch mix (decode, prefill, mixed)
+with the slowest steps, the longest CPU calls into CUDA on the thread that runs the
+steps, and the copies between host and GPU. A synchronize call with a high time per
+step means the CPU waits for the GPU there: find the caller with `with_stack`.
 
 Check the `--wait` pattern against the kernel names in your trace. Any all-reduce,
 NCCL or not, counts as busy although it includes waiting for the slowest rank.
@@ -80,7 +119,56 @@ is ready while its GPU still runs another one is **queued**; count it as a part.
 Done when the parts of one batch add up to its loop time, measured from its start on
 the first rank to its next start there. If they do not, a part is missing.
 
-## 4. Read it
+### A new prompt
+
+A prompt is not a loop: it passes once, in chunks of at most
+`--max-num-batched-tokens`. Follow **one prompt** from arrival to its first token.
+
+Capture it 3 ways at the same uncached length: alone, joining running decodes, and
+returning from the prefix cache or KV tier. Use fresh text each time and check the
+request's cached token count, or a cache hit passes for a fast prefill. Repeat at a
+second length: time per token that grows with length points at attention or KV work.
+Set `max_iterations` high enough to hold every chunk, or state which chunks you saw.
+
+Write down both sides:
+
+- **The prompt**: queue, KV lookup and load, first chunk start to last chunk end,
+  sampling, first token at the client. Count the wall time of the chunks once:
+  under pipeline parallelism they can overlap. List chunks x tokens per chunk, and
+  the kernels of one chunk, which differ from those of a decode step.
+- **The other requests**: their tokens/s and step time before, during and after.
+  Cost to others = tokens/s lost x duration. A smaller chunk shortens their stall and
+  can lengthen the prompt's own wait, so report the two together.
+
+Done when the prompt's parts add up to its time to first token, and the cost to the
+other requests has a number.
+
+### The prefix cache
+
+Chat and agent traffic resends its whole history every turn, so a cache miss turns a
+short prefill into a full one. Follow **one conversation** over several turns, and
+give every prompt token a source: GPU cache, external tier, or computed
+(`vllm:prompt_tokens_by_source`, `vllm:prompt_tokens_cached_by_source`; per request,
+the cached token count in `usage` with `--enable-prompt-tokens-details`).
+
+Tokens computed beyond the new text of the turn are **lost cache**. Find the cause
+by comparing the prompt with the previous turn's, token by token:
+
+- The texts differ before the cached part should end: the client or chat template
+  changed the prefix. More cache does not help.
+- The texts match: the blocks were evicted, never stored, or cut off at a block
+  boundary. `--kv-cache-metrics` shows how long blocks live and sit idle before
+  eviction; compare that with the pause between turns.
+
+For an external tier, set bytes stored against bytes loaded back, and time a load
+against computing the same tokens. Then fill the GPU cache and the tier in turn and
+repeat the returning prompt: the first step up in time to first token is where that
+tier ends. Check whether stores slow the running decodes.
+
+Done when every lost token of the conversation has a cause, and each tier has a
+size, a return time and a share of its stored bytes that was read back.
+
+## 5. Read it
 
 - The rank with the most busy time per step sets the **pace**. Waiting on other
   ranks is usually an echo of it, so start there. When pipeline stages are within a
@@ -95,7 +183,7 @@ the first rank to its next start there. If they do not, a part is missing.
 - With speculative decoding, tokens/s = accepted tokens per step / step time.
   Compare the two separately, since acceptance varies between runs.
 
-## 5. Measure the ceiling before building
+## 6. Measure the ceiling before building
 
 A gap in a trace is an upper bound, often a loose one. Fake the fix in a
 throwaway patch: reuse stale data, skip the transfer, return a constant. Wrong
@@ -111,7 +199,10 @@ not measured and describe the patch that would measure it.
 ## Report
 
 1. A timeline of one loop, one lane per rank (Mermaid `gantt` or plain text).
-2. The parts of one batch, with their sum against the loop time.
+2. The parts of one batch against its loop time, and of one new prompt against its
+   time to first token, with the cost to other requests.
+   Prompt tokens by source, and lost cache by cause.
 3. Time and launches per step by kernel type, for the pace rank.
 4. Candidates ranked by measured ceiling x phase weight.
-5. Phases left out, and the claims that are only estimated.
+5. The hop table, with unseen hops, phases left out, and claims that are only
+   estimated.
