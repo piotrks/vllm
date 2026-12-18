@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.quantization import exl3
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
@@ -50,6 +51,7 @@ TRELLIS_MODULES = {
     "mtp.layers.0.self_attn.v_proj",
     "mtp.layers.0.self_attn.indexer.index_qk_proj",
     "mtp.layers.0.mlp.shared_expert.gate_proj",
+    "model.language_model.layers.0.mlp.experts.0.gate_proj",
     "mtp.layers.0.mlp.shared_expert.up_proj",
     "mtp.fc_embedding",
     "mtp.fc_hidden",
@@ -171,6 +173,19 @@ def test_routed_experts_use_exl3_moe_method(monkeypatch):
     method = cfg.get_quant_method(layer, LM + "model.layers.0.mlp.experts")
     assert isinstance(method, FakeMoEMethod)
     assert method.args == (cfg, layer.moe_config)
+
+
+def test_bf16_routed_experts_stay_unquantized(monkeypatch):
+    monkeypatch.setattr(
+        exl3, "UnquantizedFusedMoEMethod", lambda moe: ("unquantized", moe)
+    )
+    cfg = make_config()
+    layer = fake(RoutedExperts)
+    layer.moe_config = object()
+
+    method = cfg.get_quant_method(layer, LM + "model.layers.9.mlp.experts")
+
+    assert method == ("unquantized", layer.moe_config)
 
 
 def _new_layer(method, in_f, out_sizes, **kw):

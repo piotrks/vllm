@@ -15,7 +15,10 @@ from typing import Any
 import torch
 from torch.nn.parameter import Parameter
 
-from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe import (
+    RoutedExperts,
+    UnquantizedFusedMoEMethod,
+)
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -169,6 +172,9 @@ class Exl3Config(QuantizationConfig):
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, RoutedExperts):
+            experts = prefix[: prefix.rindex("experts") + len("experts")]
+            if not self._is_quantized(f"{experts}.0.gate_proj"):
+                return UnquantizedFusedMoEMethod(layer.moe_config)
             from .exl3_moe import Exl3MoEMethod
 
             return Exl3MoEMethod(self, layer.moe_config)
