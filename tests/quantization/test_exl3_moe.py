@@ -16,6 +16,8 @@ HIDDEN, INTER, K = 32, 16, 2
 PROJ_SHARD = {"gate": "w1", "up": "w3", "down": "w2"}
 PROJ_SHAPE = {"gate": (HIDDEN, INTER), "up": (HIDDEN, INTER), "down": (INTER, HIDDEN)}
 COUNT, TOKEN, WEIGHT = 2, 3, 4  # exl3_moe positional args
+SLOTS, BASE, COUNT_LO, COUNT_HI, M_TILE = 31, 32, 33, 34, 35
+ROW_TIERS = [(1, 16, 16), (17, 32, 32), (33, 256, 64)]
 PTR_TABLES = {"gate": 13, "up": 16, "down": 19}  # (trellis, suh, svh) from here
 # exl3_moe_coop positional args
 SEL, RW, MIN_E, MAX_E, HI, COOP_TABLES, SCRATCH, OUT = 1, 2, 3, 4, 5, 6, 27, 34
@@ -25,12 +27,28 @@ class FakeExt:
     def __init__(self):
         self.calls = []
         self.coop_calls = []
+        self.processed = []  # (expert, rows, m_tile)
+        self.tokens = {}  # expert -> tokens it ran
 
     def exl3_moe_max_concurrency(self, device):
         return 2
 
     def exl3_moe(self, *args):
+        """Records the call; runs the experts inside [count_lo, count_hi] only."""
         self.calls.append(tuple(a.clone() if torch.is_tensor(a) else a for a in args))
+        xh, count, tok, wgt, slots, base = (
+            args[0], args[COUNT], args[TOKEN], args[WEIGHT], args[SLOTS], args[BASE]
+        )
+        start = 0
+        for e in range(len(count) - 1):  # the last entry = not local
+            c = int(count[e])
+            if args[COUNT_LO] <= c <= args[COUNT_HI]:
+                rows = slice(start, start + c)
+                b = int(base[e])
+                slots[b : b + c] = xh[tok[rows]].float() * wgt[rows, None].float()
+                self.tokens.setdefault(e, []).extend(tok[rows].tolist())
+                self.processed.append((e, c, args[M_TILE]))
+            start += c
 
     def exl3_moe_coop(self, *args):
         self.coop_calls.append(args)
@@ -147,7 +165,7 @@ def test_shuffled_load_lands_in_expert_order(ext):
     method.process_weights_after_loading(layer)
     x = torch.zeros(1, HIDDEN, dtype=torch.float16)
     run_apply(method, layer, x, *route(1, [[0, 1]]))
-    (call,) = ext.calls
+    call = ext.calls[0]  # tiers differ only in count_lo/count_hi/m_tile
     for proj in PROJ_SHARD:
         assert ptr_table(call, proj) == expected_ptrs(layer, held, proj, [0, 1, 2])
 
@@ -158,7 +176,7 @@ def test_experts_of_one_tensor_share_one_storage(ext):
     method.process_weights_after_loading(layer)
     x = torch.zeros(1, HIDDEN, dtype=torch.float16)
     run_apply(method, layer, x, *route(1, [[0, 1]]))
-    (call,) = ext.calls
+    call = ext.calls[0]  # tiers differ only in count_lo/count_hi/m_tile
     for proj in PROJ_SHARD:
         for n, name in enumerate(("trellis", "suh", "svh")):
             views = [layer.exl3_experts[g][proj, name] for g in range(3)]
@@ -183,7 +201,7 @@ def test_apply_passes_sorted_routing(ext):
     method.process_weights_after_loading(layer)
     x = torch.zeros(2, HIDDEN, dtype=torch.float16)
     out = run_apply(method, layer, x, *route(2, [[2, 0], [0, 1]]))
-    (call,) = ext.calls
+    call = ext.calls[0]  # tiers differ only in count_lo/count_hi/m_tile
     assert call[COUNT][:3].tolist() == [2, 1, 1]
     assert int(call[COUNT].sum()) == 2 * 2
     # rows grouped by expert: e0 <- tokens {0, 1}, e1 <- {1}, e2 <- {0}
@@ -202,12 +220,12 @@ def test_non_local_expert_is_rejected(ext):
     run_apply(
         method, layer, torch.zeros(1, HIDDEN, dtype=torch.float16), *route(1, [[0, 2]])
     )
-    (call,) = ext.calls
+    call = ext.calls[0]  # tiers differ only in count_lo/count_hi/m_tile
     assert ptr_table(call, "gate") == expected_ptrs(layer, held, "gate", [2, 3])
     assert call[COUNT].tolist() == [1, 0, 1]  # expert 0 (non-local) -> sentinel
 
 
-def test_prefill_is_tiled_to_128_rows_per_expert(ext):
+def test_prefill_is_tiled_to_256_rows_per_expert(ext):
     method, layer = new_layer(2)
     load_experts(layer, [0, 1])
     method.process_weights_after_loading(layer)
@@ -215,37 +233,56 @@ def test_prefill_is_tiled_to_128_rows_per_expert(ext):
     x = torch.zeros(tokens, HIDDEN, dtype=torch.float16)
     run_apply(method, layer, x, *route(tokens, [[0, 1]] * tokens))
     assert len(ext.calls) > 1
-    seen = {0: [], 1: []}
-    for call in ext.calls:
-        count = call[COUNT].tolist()
-        assert max(count[:2]) <= 128
-        start = 0
-        for e in (0, 1):
-            seen[e] += call[TOKEN][start : start + count[e]].tolist()
-            start += count[e]
+    assert max(int(c[COUNT][:2].max()) for c in ext.calls) <= 256
     for e in (0, 1):
-        assert sorted(seen[e]) == list(range(tokens))
+        assert sorted(ext.tokens[e]) == list(range(tokens))
 
 
 def test_padded_prefill_routes_every_real_token(ext):
     method, layer = new_layer(4)
     load_experts(layer, [0, 1, 2, 3])
     method.process_weights_after_loading(layer)
-    real, padded = 130, 256
+    real, padded = 258, 512
     ids = [[0, 1, 2, 3]] * real + [[-1] * 4] * (padded - real)
     x = torch.zeros(padded, HIDDEN, dtype=torch.float16)
 
     run_apply(method, layer, x, *route(padded, ids))
 
-    seen = {e: [] for e in range(4)}
-    for call in ext.calls:
-        count = call[COUNT].tolist()
-        start = 0
-        for e in range(4):
-            seen[e] += call[TOKEN][start : start + count[e]].tolist()
-            start += count[e]
     for e in range(4):
-        assert sorted(seen[e]) == list(range(real))
+        assert sorted(ext.tokens[e]) == list(range(real))
+
+
+def tile_layer(n):
+    method, layer = new_layer(n)
+    load_experts(layer, range(n))
+    method.process_weights_after_loading(layer)
+    return method, layer
+
+
+def test_row_tiers_cover_every_row_count_once(ext):
+    method, layer = tile_layer(4)
+    for tokens in (3, 300):  # one row group, several
+        ext.calls.clear()
+        x = torch.arange(1, tokens * HIDDEN + 1, dtype=torch.float16).view(tokens, -1)
+        x /= 1024
+        weights, ids = route(tokens, [[0, 1, 2, 3]] * tokens)
+        out = run_apply(method, layer, x, weights, ids)
+        tiers = sorted({(c[COUNT_LO], c[COUNT_HI], c[M_TILE]) for c in ext.calls})
+        assert tiers == ROW_TIERS
+        assert tiers[0][0] == 1 and tiers[-1][1] == 256
+        assert all(a[1] + 1 == b[0] for a, b in zip(tiers, tiers[1:]))
+        assert torch.allclose(out.float(), x.float(), atol=1e-2)  # 4 * 1/4 * x
+
+
+@pytest.mark.parametrize(
+    "rows, m_tile", [(1, 16), (16, 16), (17, 32), (32, 32), (33, 64), (256, 64)]
+)
+def test_expert_runs_once_in_the_tile_of_its_row_count(ext, rows, m_tile):
+    method, layer = tile_layer(2)
+    x = torch.ones(rows, HIDDEN, dtype=torch.float16)
+    out = run_apply(method, layer, x, *route(rows, [[0]] * rows))
+    assert ext.processed == [(0, rows, m_tile)]
+    assert torch.equal(out.float(), x.float() * 1.0)
 
 
 def coop_layer(expert_map=None):

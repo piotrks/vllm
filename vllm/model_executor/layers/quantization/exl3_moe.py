@@ -17,7 +17,9 @@ from vllm.model_executor.layers.quantization.exl3 import Exl3Config, kernel_poli
 
 _TENSORS = ("trellis", "suh", "svh", "mul1")
 _PROJ = {"w1": "gate", "w3": "up", "w2": "down"}
-_ROW_CAP = 128  # rows per expert the kernel's temp buffers hold
+_ROW_CAP = 256  # rows per expert the kernel's temp buffers hold
+# (count_lo, count_hi, m_tile): row tile by rows per expert, each count once
+_ROW_TIERS = ((1, 16, 16), (17, 32, 32), (33, _ROW_CAP, 64))
 _ACT_SILU = 0
 _COOP_ROWS = 32  # token rows the fused decode kernel takes (exllamav3 MAX_BSZN)
 _COOP_SLOTS = 256  # (token, expert) slots the decode kernel's scratch holds
@@ -217,12 +219,13 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 idx = (starts[t] + pos).clamp(max=rows - 1)
                 tok_t, wgt_t = tok[idx], wgt[idx]
             base = starts[t] + counts[t].cumsum(0) - counts[t]
-            ext.exl3_moe(
-                xh, out, counts[t], tok_t, wgt_t, *temps,
-                _ACT_SILU, kg, ku, kd, *layer.exl3_ptrs,
-                False, True, False, True, False, True,
-                0.0, 0.0, -1, slots, base, 1, _ROW_CAP, 16, None,
-            )  # fmt: skip
+            for lo, hi, m_tile in _ROW_TIERS:
+                ext.exl3_moe(
+                    xh, out, counts[t], tok_t, wgt_t, *temps,
+                    _ACT_SILU, kg, ku, kd, *layer.exl3_ptrs,
+                    False, True, False, True, False, True,
+                    0.0, 0.0, -1, slots, base, lo, hi, m_tile, None,
+                )  # fmt: skip
         slot = torch.empty_like(pick).scatter_(0, pick, pos).view(tokens, topk)
         out = slots[slot[:, 0]]
         for k in range(1, topk):
