@@ -42,6 +42,7 @@ from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custo
 _SHARD_ORDER = {"q": 0, "k": 1, "v": 2}
 _TENSORS = ("trellis", "suh", "svh", "mul1")
 _HAD_BLOCK = 128
+_NCCL_SMS = 8
 _TILE = 16
 # Per tensor: (dim, elements per index) on the input and the output side.
 _IN_DIM = {"trellis": (0, _TILE), "suh": (0, 1)}
@@ -123,8 +124,12 @@ def _exl3_gemm(
 ) -> torch.Tensor:
     import exllamav3_ext as ext
 
+    # The tile GEMM needs its whole grid co-resident; leave SMs for NCCL kernels.
+    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
     y = torch.empty(x.shape[0], svh.numel(), dtype=torch.float16, device=x.device)
-    ext.exl3_gemm(x, trellis, y, suh, torch.empty_like(x), svh, -1, False, True, 0)
+    ext.exl3_gemm(
+        x, trellis, y, suh, torch.empty_like(x), svh, -1, False, True, sms - _NCCL_SMS
+    )
     return y
 
 
