@@ -13,7 +13,7 @@ from torch.nn.parameter import Parameter
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import set_weight_attrs
-from vllm.model_executor.layers.quantization.exl3 import Exl3Config, ext_bf16_io
+from vllm.model_executor.layers.quantization.exl3 import Exl3Config, bf16_io_policy
 
 _TENSORS = ("trellis", "suh", "svh", "mul1")
 _PROJ = {"w1": "gate", "w3": "up", "w2": "down"}
@@ -141,7 +141,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             first["down", "trellis"].shape[1] * 16,
         )
         layer.exl3_range = self._local_range(layer)
-        layer.exl3_bf16_io = ext_bf16_io()
+        layer.exl3_bf16_io = bf16_io_policy(first["gate", "trellis"].device)[1]
 
     @staticmethod
     def _local_range(layer: torch.nn.Module) -> tuple[int, int] | None:

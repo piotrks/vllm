@@ -371,8 +371,16 @@ def test_apply_runs_each_part_and_concatenates(monkeypatch):
     assert calls == [(False, True, 74), (False, True, 74)]
 
 
-@pytest.mark.parametrize("bf16_io", [False, True])
-def test_apply_casts_to_fp16_only_without_bf16_io(monkeypatch, bf16_io):
+@pytest.mark.parametrize(
+    "cap, rows, want",
+    [
+        (None, 6, torch.float16),  # unknown arch or no bf16 IO in the ext
+        ((8, 6), 5, torch.bfloat16),
+        ((8, 9), 12, torch.bfloat16),
+        ((8, 6), 4, torch.float16),  # fp32 GEMV rows: it reads fp16 only
+    ],
+)
+def test_apply_casts_to_fp16_unless_bf16_io_tile_gemm(monkeypatch, cap, rows, want):
     io = []
 
     def exl3_gemm(x, trellis, y, suh, xh, svh, shape, mcg, mul1, sms):
@@ -380,17 +388,34 @@ def test_apply_casts_to_fp16_only_without_bf16_io(monkeypatch, bf16_io):
         return 0
 
     ext = types.SimpleNamespace(exl3_gemm=exl3_gemm, g_get_num_sms=lambda dev: 82)
-    if bf16_io:
-        ext.HAS_BF16_IO = True
     monkeypatch.setitem(sys.modules, "exllamav3_ext", ext)
+    monkeypatch.setattr(
+        exl3, "bf16_io_policy", lambda dev: exl3._BF16_IO.get(cap, exl3._NO_BF16_IO)
+    )
     method = Exl3LinearMethod(make_config())
     layer = _new_layer(method, 32, [128])
     _load(layer, 0, _shard_tensors(32, 128, 4, 1))
     method.process_weights_after_loading(layer)
-    out = method.apply(layer, torch.ones(3, 32, dtype=torch.bfloat16))
-    assert out.dtype == torch.bfloat16 and out.shape == (3, 128)
-    want = torch.bfloat16 if bf16_io else torch.float16
+    out = method.apply(layer, torch.ones(rows, 32, dtype=torch.bfloat16))
+    assert out.dtype == torch.bfloat16 and out.shape == (rows, 128)
     assert io == [(want, want)]
+
+
+@pytest.mark.parametrize(
+    "has_bf16_io, device, cap, want",
+    [
+        (True, "cuda:0", (8, 6), (5, False)),
+        (True, "cuda:0", (8, 9), (5, True)),
+        (True, "cuda:0", (12, 0), exl3._NO_BF16_IO),  # unknown arch: casts
+        (False, "cuda:0", (8, 9), exl3._NO_BF16_IO),  # old ext: casts
+        (True, "cpu", (8, 9), exl3._NO_BF16_IO),
+    ],
+)
+def test_bf16_io_policy_per_arch(monkeypatch, has_bf16_io, device, cap, want):
+    ext = types.SimpleNamespace(HAS_BF16_IO=has_bf16_io)
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", ext)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: cap)
+    assert exl3.bf16_io_policy(torch.device(device)) == want
 
 
 def test_lm_head_trellis_is_reconstructed_to_bf16_weight(monkeypatch):
@@ -466,5 +491,5 @@ def test_gemm_custom_op_has_fake_impl_for_torch_compile():
             torch.empty(32, dtype=torch.float16),
             torch.empty(128, dtype=torch.float16),
         )
-        y = torch.ops.vllm.exl3_gemm(x, trellis, suh, svh)
-    assert y.shape == (3, 128) and y.dtype == torch.float16
+        y = torch.ops.vllm.exl3_gemm(x, [trellis] * 2, [suh] * 2, [svh] * 2, True)
+    assert y.shape == (3, 256) and y.dtype == torch.float16

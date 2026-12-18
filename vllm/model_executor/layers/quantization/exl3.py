@@ -11,6 +11,7 @@ The lm_head is reconstructed to a bf16 weight at load, so it stays a plain head.
 """
 
 import re
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,6 +44,11 @@ _SHARD_ORDER = {"q": 0, "k": 1, "v": 2}
 _TENSORS = ("trellis", "suh", "svh", "mul1")
 _HAD_BLOCK = 128
 _NCCL_SMS = 8
+# bf16 IO per (major, minor), from GPU A/B benches: (min rows for exl3_gemm, coop MoE).
+# Fewer rows may take the fp32 GEMV, which reads fp16 only and beats bf16 IO there.
+# sm_86 coop MoE is slower with bf16 IO. Other archs keep the fp16 casts.
+_BF16_IO = {(8, 6): (5, False), (8, 9): (5, True)}
+_NO_BF16_IO = (sys.maxsize, False)
 _TILE = 16
 # Per tensor: (dim, elements per index) on the input and the output side.
 _IN_DIM = {"trellis": (0, _TILE), "suh": (0, 1)}
@@ -124,33 +130,46 @@ class Exl3Part:
     mul1: torch.Tensor
 
 
-def ext_bf16_io() -> bool:
-    """Whether the ext kernels take bf16 activations (no fp16 casts around them)."""
+def bf16_io_policy(device: torch.device) -> tuple[int, bool]:
+    """(min rows for bf16 exl3_gemm IO, bf16 coop MoE IO) on device's arch."""
     try:
         import exllamav3_ext as ext
     except ImportError:
-        return False
-    return bool(getattr(ext, "HAS_BF16_IO", False))
+        return _NO_BF16_IO
+    if device.type != "cuda" or not getattr(ext, "HAS_BF16_IO", False):
+        return _NO_BF16_IO
+    return _BF16_IO.get(torch.cuda.get_device_capability(device), _NO_BF16_IO)
 
 
 def _exl3_gemm(
-    x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: torch.Tensor
+    x: torch.Tensor,
+    trellis: list[torch.Tensor],
+    suh: list[torch.Tensor],
+    svh: list[torch.Tensor],
+    bf16_min_rows: int,
 ) -> torch.Tensor:
+    """Concatenated outputs of every part, in x.dtype."""
     import exllamav3_ext as ext
 
     # The tile GEMM needs its whole grid co-resident; leave SMs for NCCL kernels.
-    sms = ext.g_get_num_sms(x.device.index)
-    y = x.new_empty(x.shape[0], svh.numel())
-    ext.exl3_gemm(
-        x, trellis, y, suh, torch.empty_like(x), svh, -1, False, True, sms - _NCCL_SMS
-    )
-    return y
+    sms = ext.g_get_num_sms(x.device.index) - _NCCL_SMS
+    bf16 = x.dtype == torch.bfloat16 and x.shape[0] >= bf16_min_rows
+    xa = x if bf16 else x.to(torch.float16)
+    outs = []
+    for t, u, v in zip(trellis, suh, svh):
+        outs.append(xa.new_empty(xa.shape[0], v.numel()))
+        ext.exl3_gemm(xa, t, outs[-1], u, torch.empty_like(xa), v, -1, False, True, sms)
+    return (outs[0] if len(outs) == 1 else torch.cat(outs, dim=-1)).to(x.dtype)
 
 
 def _exl3_gemm_fake(
-    x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: torch.Tensor
+    x: torch.Tensor,
+    trellis: list[torch.Tensor],
+    suh: list[torch.Tensor],
+    svh: list[torch.Tensor],
+    bf16_min_rows: int,
 ) -> torch.Tensor:
-    return x.new_empty(x.shape[0], svh.numel())
+    return x.new_empty(x.shape[0], sum(v.numel() for v in svh))
 
 
 direct_register_custom_op("exl3_gemm", _exl3_gemm, fake_impl=_exl3_gemm_fake)
@@ -296,7 +315,11 @@ class Exl3LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.exl3_parts = _pop_parts(layer)
-        layer.exl3_bf16_io = ext_bf16_io()
+        parts = layer.exl3_parts
+        layer.exl3_args = [
+            [getattr(p, n) for p in parts] for n in ("trellis", "suh", "svh")
+        ]
+        layer.exl3_bf16_min_rows = bf16_io_policy(parts[0].trellis.device)[0]
         if sum(p.svh.numel() for p in layer.exl3_parts) != sum(layer.exl3_output_sizes):
             raise ValueError("EXL3 shard sizes do not match the layer output size")
 
@@ -306,12 +329,8 @@ class Exl3LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x2 = x.reshape(-1, x.shape[-1])
-        if not layer.exl3_bf16_io:
-            x2 = x2.to(torch.float16)
-        x2 = x2.contiguous()
-        outs = [exl3_gemm(x2, p.trellis, p.suh, p.svh) for p in layer.exl3_parts]
-        out = (outs[0] if len(outs) == 1 else torch.cat(outs, dim=-1)).to(x.dtype)
+        x2 = x.reshape(-1, x.shape[-1]).contiguous()
+        out = exl3_gemm(x2, *layer.exl3_args, layer.exl3_bf16_min_rows)
         if bias is not None:
             out = out + bias
         return out.reshape(*x.shape[:-1], -1)
