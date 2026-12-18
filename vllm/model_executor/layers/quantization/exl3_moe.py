@@ -140,6 +140,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             count = torch.zeros(n + 1, dtype=torch.long, device=dev)
             count.scatter_add_(0, local, torch.ones_like(local))
             rank = torch.arange(rows, device=dev) - (count.cumsum(0) - count)[key]
+            rank = torch.where(key == n, 0, rank)  # padding stays in tile 0
             key = rank // _ROW_CAP * (n + 1) + key
             order = key.argsort()
             key, tok, wgt = key[order], tok[order], wgt[order]

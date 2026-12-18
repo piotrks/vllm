@@ -179,3 +179,24 @@ def test_prefill_is_tiled_to_128_rows_per_expert(ext):
             start += count[e]
     for e in (0, 1):
         assert sorted(seen[e]) == list(range(tokens))
+
+
+def test_padded_prefill_routes_every_real_token(ext):
+    method, layer = new_layer(4)
+    load_experts(layer, [0, 1, 2, 3])
+    method.process_weights_after_loading(layer)
+    real, padded = 130, 256
+    ids = [[0, 1, 2, 3]] * real + [[-1] * 4] * (padded - real)
+    x = torch.zeros(padded, HIDDEN, dtype=torch.float16)
+
+    run_apply(method, layer, x, *route(padded, ids))
+
+    seen = {e: [] for e in range(4)}
+    for call in ext.calls:
+        count = call[COUNT].tolist()
+        start = 0
+        for e in range(4):
+            seen[e] += call[TOKEN][start : start + count[e]].tolist()
+            start += count[e]
+    for e in range(4):
+        assert sorted(seen[e]) == list(range(real))
