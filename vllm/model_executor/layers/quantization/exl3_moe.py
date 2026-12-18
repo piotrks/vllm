@@ -111,23 +111,29 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         use_cuda = torch.cuda.is_available()
         ptrs = {}
         ks = {}
+        experts = layer.exl3_experts
         for proj in _PROJ.values():
-            for name in _TENSORS[:3]:
-                tensors = []
-                for i, expert in enumerate(layer.exl3_experts):
+            for i, expert in enumerate(experts):
+                for name in _TENSORS[:3]:
                     if (proj, name) not in expert:
                         raise ValueError(f"EXL3: expert {i} lacks {proj}.{name}")
-                    t = expert[proj, name]
-                    expert[proj, name] = t = t.cuda() if use_cuda and t.is_cpu else t
-                    tensors.append(t)
-                ptrs[proj, name] = torch.tensor(
-                    [t.data_ptr() for t in tensors], dtype=torch.int64, device=t.device
-                )
-            if any(int(e[proj, "mul1"]) == 0 for e in layer.exl3_experts):
+            if any(int(e[proj, "mul1"]) == 0 for e in experts):
                 raise NotImplementedError("EXL3 MoE supports the mul1 codebook only")
-            ks[proj] = {e[proj, "trellis"].shape[-1] // 16 for e in layer.exl3_experts}
+            ks[proj] = {e[proj, "trellis"].shape[-1] // 16 for e in experts}
             if len(ks[proj]) != 1:
                 raise NotImplementedError(f"EXL3 {proj}: experts differ in bitrate")
+            for name in _TENSORS[:3]:
+                # One allocation per (proj, name) keeps the GPU heap unfragmented
+                stacked = torch.stack([e.pop((proj, name)) for e in experts])
+                if use_cuda and stacked.is_cpu:
+                    stacked = stacked.cuda()
+                for e, t in zip(experts, stacked):
+                    e[proj, name] = t
+                ptrs[proj, name] = torch.tensor(
+                    [t.data_ptr() for t in stacked],
+                    dtype=torch.int64,
+                    device=stacked.device,
+                )
         for name in _TENSORS:
             for prefix in ("w13", "w2"):
                 delattr(layer, f"{prefix}_{name}")

@@ -114,11 +114,17 @@ def ptr_table(call, proj):
     return [t.tolist() for t in call[PTR_TABLES[proj] : PTR_TABLES[proj] + 3]]
 
 
-def expected_ptrs(held, proj, global_ids):
-    return [
-        [held[g, proj][n].data_ptr() for g in global_ids]
-        for n in ("trellis", "suh", "svh")
-    ]
+def expected_ptrs(layer, held, proj, global_ids):
+    """Pointers of the processed tensors, each checked against the loaded expert."""
+    out = []
+    for n in ("trellis", "suh", "svh"):
+        row = []
+        for local, g in enumerate(global_ids):
+            t = layer.exl3_experts[local][proj, n]
+            assert torch.equal(t, held[g, proj][n])
+            row.append(t.data_ptr())
+        out.append(row)
+    return out
 
 
 def route(tokens, ids):
@@ -143,7 +149,32 @@ def test_shuffled_load_lands_in_expert_order(ext):
     run_apply(method, layer, x, *route(1, [[0, 1]]))
     (call,) = ext.calls
     for proj in PROJ_SHARD:
-        assert ptr_table(call, proj) == expected_ptrs(held, proj, [0, 1, 2])
+        assert ptr_table(call, proj) == expected_ptrs(layer, held, proj, [0, 1, 2])
+
+
+def test_experts_of_one_tensor_share_one_storage(ext):
+    method, layer = new_layer(3)
+    held = load_experts(layer, [2, 0, 1])
+    method.process_weights_after_loading(layer)
+    x = torch.zeros(1, HIDDEN, dtype=torch.float16)
+    run_apply(method, layer, x, *route(1, [[0, 1]]))
+    (call,) = ext.calls
+    for proj in PROJ_SHARD:
+        for n, name in enumerate(("trellis", "suh", "svh")):
+            views = [layer.exl3_experts[g][proj, name] for g in range(3)]
+            for g, t in enumerate(views):
+                assert torch.equal(t, held[g, proj][name])
+            assert len({t.untyped_storage().data_ptr() for t in views}) == 1
+            assert ptr_table(call, proj)[n] == [t.data_ptr() for t in views]
+
+
+def test_experts_with_different_bitrates_are_rejected(ext):
+    method, layer = new_layer(2)
+    load_experts(layer, [0, 1])
+    wide = layer.exl3_experts[1]["down", "trellis"]
+    layer.exl3_experts[1]["down", "trellis"] = torch.cat([wide, wide], dim=-1)
+    with pytest.raises(NotImplementedError, match="down: experts differ in bitrate"):
+        method.process_weights_after_loading(layer)
 
 
 def test_apply_passes_sorted_routing(ext):
@@ -172,7 +203,7 @@ def test_non_local_expert_is_rejected(ext):
         method, layer, torch.zeros(1, HIDDEN, dtype=torch.float16), *route(1, [[0, 2]])
     )
     (call,) = ext.calls
-    assert ptr_table(call, "gate") == expected_ptrs(held, "gate", [2, 3])
+    assert ptr_table(call, "gate") == expected_ptrs(layer, held, "gate", [2, 3])
     assert call[COUNT].tolist() == [1, 0, 1]  # expert 0 (non-local) -> sentinel
 
 
@@ -238,7 +269,9 @@ def test_decode_batch_runs_coop_with_ep_range(coop):
     assert call[SEL].tolist() == ids.tolist()  # global ids; the kernel subtracts min
     assert call[RW].dtype == torch.float16
     tables = call[COOP_TABLES : COOP_TABLES + 9]
-    want = [t for p in ("gate", "up", "down") for t in expected_ptrs(held, p, [2, 3])]
+    want = [
+        t for p in ("gate", "up", "down") for t in expected_ptrs(layer, held, p, [2, 3])
+    ]
     assert [t.tolist() for t in tables] == want
     assert out.shape == x.shape and out.dtype == x.dtype
 
