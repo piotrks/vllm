@@ -390,7 +390,7 @@ def test_apply_casts_to_fp16_unless_bf16_io_tile_gemm(monkeypatch, cap, rows, wa
     ext = types.SimpleNamespace(exl3_gemm=exl3_gemm, g_get_num_sms=lambda dev: 82)
     monkeypatch.setitem(sys.modules, "exllamav3_ext", ext)
     monkeypatch.setattr(
-        exl3, "bf16_io_policy", lambda dev: exl3._BF16_IO.get(cap, exl3._NO_BF16_IO)
+        exl3, "kernel_policy", lambda dev: exl3._POLICY.get(cap, exl3._DEFAULT_POLICY)
     )
     method = Exl3LinearMethod(make_config())
     layer = _new_layer(method, 32, [128])
@@ -401,21 +401,101 @@ def test_apply_casts_to_fp16_unless_bf16_io_tile_gemm(monkeypatch, cap, rows, wa
     assert io == [(want, want)]
 
 
+BF16_EXT = {"HAS_BF16_IO": True}
+MULTI_EXT = BF16_EXT | {"exl3_gemm_multi": None}
+
+
 @pytest.mark.parametrize(
-    "has_bf16_io, device, cap, want",
+    "ext, device, cap, want",
     [
-        (True, "cuda:0", (8, 6), (5, True)),
-        (True, "cuda:0", (8, 9), (5, True)),
-        (True, "cuda:0", (12, 0), exl3._NO_BF16_IO),  # unknown arch: casts
-        (False, "cuda:0", (8, 9), exl3._NO_BF16_IO),  # old ext: casts
-        (True, "cpu", (8, 9), exl3._NO_BF16_IO),
+        (MULTI_EXT, "cuda:0", (8, 6), (5, True, True)),
+        (MULTI_EXT, "cuda:0", (8, 9), (5, True, True)),
+        (BF16_EXT, "cuda:0", (8, 9), (5, True, False)),  # ext without multi
+        (MULTI_EXT, "cuda:0", (12, 0), exl3._DEFAULT_POLICY),  # unknown arch
+        ({}, "cuda:0", (8, 9), exl3._DEFAULT_POLICY),  # old ext: casts
+        (MULTI_EXT, "cpu", (8, 9), exl3._DEFAULT_POLICY),
     ],
 )
-def test_bf16_io_policy_per_arch(monkeypatch, has_bf16_io, device, cap, want):
-    ext = types.SimpleNamespace(HAS_BF16_IO=has_bf16_io)
-    monkeypatch.setitem(sys.modules, "exllamav3_ext", ext)
+def test_kernel_policy_per_arch(monkeypatch, ext, device, cap, want):
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", types.SimpleNamespace(**ext))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: cap)
-    assert exl3.bf16_io_policy(torch.device(device)) == want
+    assert exl3.kernel_policy(torch.device(device)) == want
+
+
+def _fake_kernels(calls):
+    """CPU stand-ins for both kernels: y = ((x * suh) @ W(trellis)) * svh."""
+
+    def run(x, trellis, suh, svh):
+        w = trellis[..., 0].float().repeat_interleave(16, 0).repeat_interleave(16, 1)
+        return (x.float() * suh.float()) @ w * svh.float()
+
+    def exl3_gemm(x, trellis, y, suh, xh, svh, shape, mcg, mul1, sms):
+        calls.append(("gemm", x.dtype, svh.numel()))
+        y.copy_(run(x, trellis, suh, svh))
+
+    def exl3_gemm_multi(x, trellis, y, suh, xh, svh, src_n, mcg, mul1, sms):
+        assert xh.shape == (len(src_n), *x.shape) and (mcg, mul1, sms) == (0, 1, 74)
+        assert trellis.is_contiguous() and x.dtype == y.dtype == xh.dtype
+        calls.append(("multi", x.dtype, src_n))
+        tiles = [n // 16 for n in src_n]
+        sources = zip(trellis.split(tiles, 1), suh.chunk(len(src_n)), svh.split(src_n))
+        y.copy_(torch.cat([run(x, *src) for src in sources], -1))
+
+    return types.SimpleNamespace(
+        exl3_gemm=exl3_gemm,
+        exl3_gemm_multi=exl3_gemm_multi,
+        g_get_num_sms=lambda dev: 82,
+    )
+
+
+def _apply_merged(monkeypatch, fuse, shards, rows):
+    """(kernel calls, output, parts) of a merged layer of (width, K) shards."""
+    calls = []
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", _fake_kernels(calls))
+    monkeypatch.setattr(
+        exl3, "kernel_policy", lambda dev: exl3.KernelPolicy(5, True, fuse)
+    )
+    gen = torch.Generator().manual_seed(0)
+    layer = _new_layer(Exl3LinearMethod(make_config()), 128, [n for n, _ in shards])
+    for sid, (n, k) in enumerate(shards):
+        tensors = _shard_tensors(128, n, k, sid + 1)
+        tensors["trellis"].random_(-3, 4, generator=gen)
+        _load(layer, sid, tensors)
+    method = Exl3LinearMethod(make_config())
+    method.process_weights_after_loading(layer)
+    x = torch.randn(rows, 128, generator=gen).to(torch.bfloat16)
+    return calls, method.apply(layer, x), layer.exl3_parts
+
+
+@pytest.mark.parametrize("rows", [1, 3, 6])
+@pytest.mark.parametrize("widths", [[640, 640], [2560, 1024], [1536, 256, 256]])
+def test_same_bitrate_parts_run_as_one_call(monkeypatch, widths, rows):
+    shards = [(n, 6) for n in widths]
+
+    _, want, _ = _apply_merged(monkeypatch, False, shards, rows)
+    calls, out, parts = _apply_merged(monkeypatch, True, shards, rows)
+
+    assert calls == [("multi", torch.bfloat16, widths)]
+    assert len(parts) == 1  # the per-shard trellises are not kept next to it
+    assert out.dtype == torch.bfloat16
+    torch.testing.assert_close(out, want, rtol=2**-7, atol=2**-7)
+
+
+@pytest.mark.parametrize(
+    "shards",
+    [
+        [(256, 6), (256, 5)],  # mixed bitrates
+        [(256, 6), (192, 6)],  # off the 128-wide Hadamard blocks
+        [(128, 6)] * 5,  # more sources than the kernel takes
+        [(256, 6)],
+    ],
+)
+def test_parts_the_merged_kernel_cannot_take_run_separately(monkeypatch, shards):
+    _, want, _ = _apply_merged(monkeypatch, False, shards, 6)
+    calls, out, _ = _apply_merged(monkeypatch, True, shards, 6)
+
+    assert calls == [("gemm", torch.bfloat16, n) for n, _ in shards]
+    assert torch.equal(out, want)
 
 
 def test_lm_head_trellis_is_reconstructed_to_bf16_weight(monkeypatch):
@@ -491,5 +571,5 @@ def test_gemm_custom_op_has_fake_impl_for_torch_compile():
             torch.empty(32, dtype=torch.float16),
             torch.empty(128, dtype=torch.float16),
         )
-        y = torch.ops.vllm.exl3_gemm(x, [trellis] * 2, [suh] * 2, [svh] * 2, True)
+        y = torch.ops.vllm.exl3_gemm(x, [trellis] * 2, [suh] * 2, [svh] * 2, 5, [])
     assert y.shape == (3, 256) and y.dtype == torch.float16

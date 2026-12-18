@@ -4,7 +4,8 @@
 
 Only SM86/89 and the mul1 codebook are supported.
 A linear is EXL3 iff the checkpoint holds `<module>.trellis`. Each checkpoint
-tensor keeps its own suh/svh, so a merged layer runs one kernel call per shard.
+tensor keeps its own suh/svh; shards of a merged layer that share a bitrate run
+as one kernel call where `kernel_policy` allows it, else as one call per shard.
 Tensor parallel slices whole 128-wide Hadamard blocks, as exllamav3's own TP:
 column shards take trellis columns + svh, row shards take trellis rows + suh.
 The lm_head is reconstructed to a bf16 weight at load, so it stays a plain head.
@@ -13,7 +14,7 @@ The lm_head is reconstructed to a bf16 weight at load, so it stays a plain head.
 import re
 import sys
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from torch.nn.parameter import Parameter
@@ -44,11 +45,20 @@ _SHARD_ORDER = {"q": 0, "k": 1, "v": 2}
 _TENSORS = ("trellis", "suh", "svh", "mul1")
 _HAD_BLOCK = 128
 _NCCL_SMS = 8
-# bf16 IO per (major, minor), from GPU A/B benches: (min rows for exl3_gemm, coop MoE).
-# Fewer rows may take the fp32 GEMV, which reads fp16 only and beats bf16 IO there.
-# Other archs keep the fp16 casts.
-_BF16_IO = {(8, 6): (5, True), (8, 9): (5, True)}
-_NO_BF16_IO = (sys.maxsize, False)
+_MAX_FUSED = 4  # sources per exl3_gemm_multi call
+
+
+class KernelPolicy(NamedTuple):
+    # Fewer rows may take the fp32 GEMV, which reads fp16 only and beats bf16 IO.
+    bf16_min_rows: int
+    moe_bf16: bool
+    # One exl3_gemm_multi per merged layer, at any row count.
+    fuse: bool
+
+
+# Per (major, minor), from GPU A/B benches. Other archs cast to fp16, unfused.
+_POLICY = {(8, 6): KernelPolicy(5, True, True), (8, 9): KernelPolicy(5, True, True)}
+_DEFAULT_POLICY = KernelPolicy(sys.maxsize, False, False)
 _TILE = 16
 # Per tensor: (dim, elements per index) on the input and the output side.
 _IN_DIM = {"trellis": (0, _TILE), "suh": (0, 1)}
@@ -130,15 +140,35 @@ class Exl3Part:
     mul1: torch.Tensor
 
 
-def bf16_io_policy(device: torch.device) -> tuple[int, bool]:
-    """(min rows for bf16 exl3_gemm IO, bf16 coop MoE IO) on device's arch."""
+def kernel_policy(device: torch.device) -> KernelPolicy:
+    """How to call the ext kernels on device's arch."""
     try:
         import exllamav3_ext as ext
     except ImportError:
-        return _NO_BF16_IO
+        return _DEFAULT_POLICY
     if device.type != "cuda" or not getattr(ext, "HAS_BF16_IO", False):
-        return _NO_BF16_IO
-    return _BF16_IO.get(torch.cuda.get_device_capability(device), _NO_BF16_IO)
+        return _DEFAULT_POLICY
+    policy = _POLICY.get(torch.cuda.get_device_capability(device), _DEFAULT_POLICY)
+    return policy._replace(fuse=policy.fuse and hasattr(ext, "exl3_gemm_multi"))
+
+
+def _can_fuse(parts: list[Exl3Part]) -> bool:
+    return (
+        1 < len(parts) <= _MAX_FUSED
+        and len({p.K for p in parts}) == 1
+        and not any(p.svh.numel() % _HAD_BLOCK for p in parts)
+    )
+
+
+def _fuse(parts: list[Exl3Part]) -> Exl3Part:
+    """One dense trellis for all parts, with one suh row per part."""
+    return Exl3Part(
+        torch.cat([p.trellis for p in parts], 1),
+        torch.cat([p.suh for p in parts]),
+        torch.cat([p.svh for p in parts]),
+        parts[0].K,
+        parts[0].mul1,
+    )
 
 
 def _exl3_gemm(
@@ -147,14 +177,25 @@ def _exl3_gemm(
     suh: list[torch.Tensor],
     svh: list[torch.Tensor],
     bf16_min_rows: int,
+    fused_widths: list[int],
 ) -> torch.Tensor:
-    """Concatenated outputs of every part, in x.dtype."""
+    """Concatenated outputs of every part, in x.dtype.
+
+    `fused_widths`: output widths of the sources in a single `_fuse`d part.
+    """
     import exllamav3_ext as ext
 
     # The tile GEMM needs its whole grid co-resident; leave SMs for NCCL kernels.
     sms = ext.g_get_num_sms(x.device.index) - _NCCL_SMS
     bf16 = x.dtype == torch.bfloat16 and x.shape[0] >= bf16_min_rows
     xa = x if bf16 else x.to(torch.float16)
+    if fused_widths:
+        y = xa.new_empty(xa.shape[0], svh[0].numel())
+        xh = xa.new_empty(len(fused_widths), *xa.shape)
+        ext.exl3_gemm_multi(
+            xa, trellis[0], y, suh[0], xh, svh[0], fused_widths, False, True, sms
+        )
+        return y.to(x.dtype)
     outs = []
     for t, u, v in zip(trellis, suh, svh):
         outs.append(xa.new_empty(xa.shape[0], v.numel()))
@@ -168,6 +209,7 @@ def _exl3_gemm_fake(
     suh: list[torch.Tensor],
     svh: list[torch.Tensor],
     bf16_min_rows: int,
+    fused_widths: list[int],
 ) -> torch.Tensor:
     return x.new_empty(x.shape[0], sum(v.numel() for v in svh))
 
@@ -314,14 +356,18 @@ class Exl3LinearMethod(LinearMethodBase):
         _register_stash(layer, tp_split=True)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.exl3_parts = _pop_parts(layer)
-        parts = layer.exl3_parts
-        layer.exl3_args = [
-            [getattr(p, n) for p in parts] for n in ("trellis", "suh", "svh")
-        ]
-        layer.exl3_bf16_min_rows = bf16_io_policy(parts[0].trellis.device)[0]
-        if sum(p.svh.numel() for p in layer.exl3_parts) != sum(layer.exl3_output_sizes):
+        parts = _pop_parts(layer)
+        widths = [p.svh.numel() for p in parts]
+        if sum(widths) != sum(layer.exl3_output_sizes):
             raise ValueError("EXL3 shard sizes do not match the layer output size")
+        policy = kernel_policy(parts[0].trellis.device)
+        fuse = policy.fuse and _can_fuse(parts)
+        layer.exl3_parts = [_fuse(parts)] if fuse else parts
+        layer.exl3_args = [
+            *([getattr(p, n) for p in layer.exl3_parts] for n in _TENSORS[:3]),
+            0 if fuse else policy.bf16_min_rows,
+            widths if fuse else [],
+        ]
 
     def apply(
         self,
@@ -330,7 +376,7 @@ class Exl3LinearMethod(LinearMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x2 = x.reshape(-1, x.shape[-1]).contiguous()
-        out = exl3_gemm(x2, *layer.exl3_args, layer.exl3_bf16_min_rows)
+        out = exl3_gemm(x2, *layer.exl3_args)
         if bias is not None:
             out = out + bias
         return out.reshape(*x.shape[:-1], -1)

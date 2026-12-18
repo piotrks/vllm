@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.quantization import exl3_moe
-from vllm.model_executor.layers.quantization.exl3 import Exl3Config
+from vllm.model_executor.layers.quantization.exl3 import Exl3Config, KernelPolicy
 from vllm.model_executor.layers.quantization.exl3_moe import Exl3MoEMethod
 
 HIDDEN, INTER, K = 32, 16, 2
@@ -250,7 +250,8 @@ def test_decode_batch_runs_coop_with_ep_range(coop):
 def test_bf16_io_ext_takes_router_dtypes_and_writes_bf16(
     coop, monkeypatch, moe_bf16, x_dtype
 ):
-    monkeypatch.setattr(exl3_moe, "bf16_io_policy", lambda dev: (5, moe_bf16))
+    policy = KernelPolicy(5, moe_bf16, False)
+    monkeypatch.setattr(exl3_moe, "kernel_policy", lambda dev: policy)
     method, layer, _ = coop_layer()
     x = torch.zeros(2, HIDDEN, dtype=x_dtype)
     out = run_apply(method, layer, x, *route(2, [[0, 1], [2, 3]]))
