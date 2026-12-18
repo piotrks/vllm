@@ -425,9 +425,21 @@ def test_kernel_policy_per_arch(monkeypatch, ext, device, cap, want):
 def _fake_kernels(calls):
     """CPU stand-ins for both kernels: y = ((x * suh) @ W(trellis)) * svh."""
 
+    def dense(trellis):
+        return trellis[..., 0].float().repeat_interleave(16, 0).repeat_interleave(16, 1)
+
     def run(x, trellis, suh, svh):
-        w = trellis[..., 0].float().repeat_interleave(16, 0).repeat_interleave(16, 1)
-        return (x.float() * suh.float()) @ w * svh.float()
+        return (x.float() * suh.float()) @ dense(trellis) * svh.float()
+
+    def reconstruct_had_slice(w, trellis, suh, svh, K, mcg, mul1, n0):
+        calls.append(("recon", n0, w.shape[1]))
+        cols = dense(trellis)[:, n0 : n0 + w.shape[1]]
+        w.copy_(suh.float()[:, None] * cols * svh.float()[: w.shape[1]])
+
+    def hgemm_recon(x, w, y):
+        assert x.dtype == w.dtype == y.dtype == torch.float16 and y.stride(-1) == 1
+        calls.append(("hgemm", x.shape[0], w.shape[1]))
+        y.copy_(x.float() @ w.float())
 
     def exl3_gemm(x, trellis, y, suh, xh, svh, shape, mcg, mul1, sms):
         calls.append(("gemm", x.dtype, svh.numel()))
@@ -444,6 +456,8 @@ def _fake_kernels(calls):
     return types.SimpleNamespace(
         exl3_gemm=exl3_gemm,
         exl3_gemm_multi=exl3_gemm_multi,
+        reconstruct_had_slice=reconstruct_had_slice,
+        hgemm_recon=hgemm_recon,
         g_get_num_sms=lambda dev: 82,
     )
 
@@ -479,6 +493,36 @@ def test_same_bitrate_parts_run_as_one_call(monkeypatch, widths, rows):
     assert len(parts) == 1  # the per-shard trellises are not kept next to it
     assert out.dtype == torch.bfloat16
     torch.testing.assert_close(out, want, rtol=2**-7, atol=2**-7)
+
+
+@pytest.mark.parametrize("fuse", [False, True])
+@pytest.mark.parametrize("rows", [256, 2048])
+@pytest.mark.parametrize(
+    "shards", [[(256, 6)], [(256, 6), (128, 5)], [(1536, 6), (256, 6), (128, 6)]]
+)
+def test_large_batch_rebuilds_the_weight_and_matches_the_tile_gemm(
+    monkeypatch, shards, rows, fuse
+):
+    monkeypatch.setattr(exl3, "_REBUILD_MIN_ROWS", 10**9)
+    _, want, _ = _apply_merged(monkeypatch, fuse, shards, rows)
+    monkeypatch.setattr(exl3, "_REBUILD_MIN_ROWS", 256)
+    calls, out, parts = _apply_merged(monkeypatch, fuse, shards, rows)
+
+    widths = [n for n, _ in shards]
+    fused = len(parts) == 1 and len(widths) > 1
+    assert [c[0] for c in calls] == ["recon", "hgemm"] * len(widths)
+    assert [c[2] for c in calls if c[0] == "hgemm"] == widths
+    assert [c[1] for c in calls if c[0] == "recon"] == (
+        [sum(widths[:i]) for i in range(len(widths))] if fused else [0] * len(widths)
+    )
+    assert out.dtype == torch.bfloat16 and out.shape == (rows, sum(widths))
+    torch.testing.assert_close(out, want, rtol=2**-7, atol=2**-7)
+
+
+@pytest.mark.parametrize("rows", [3, 12, 255])
+def test_decode_batch_keeps_the_tile_kernels(monkeypatch, rows):
+    calls, _, _ = _apply_merged(monkeypatch, True, [(256, 6), (128, 6)], rows)
+    assert [c[0] for c in calls] == ["multi"]
 
 
 @pytest.mark.parametrize(

@@ -46,6 +46,7 @@ _TENSORS = ("trellis", "suh", "svh", "mul1")
 _HAD_BLOCK = 128
 _NCCL_SMS = 8
 _MAX_FUSED = 4  # sources per exl3_gemm_multi call
+_REBUILD_MIN_ROWS = 256  # from here, rebuilding the dense weight beats the tile GEMM
 
 
 class KernelPolicy(NamedTuple):
@@ -171,6 +172,28 @@ def _fuse(parts: list[Exl3Part]) -> Exl3Part:
     )
 
 
+def _rebuild_gemm(x, trellis, suh, svh, fused_widths) -> torch.Tensor:
+    """Per source: rebuild the fp16 weight, multiply into its output columns."""
+    import exllamav3_ext as ext
+
+    if fused_widths:
+        n0s = [sum(fused_widths[:i]) for i in range(len(fused_widths))]
+        us = suh[0].view(len(fused_widths), -1)
+        srcs = [(trellis[0], u, svh[0], a, n) for u, a, n in zip(us, n0s, fused_widths)]
+    else:
+        srcs = [(t, u, v, 0, v.numel()) for t, u, v in zip(trellis, suh, svh)]
+    xh = x.to(torch.float16)
+    y = xh.new_empty(xh.shape[0], sum(src[4] for src in srcs))
+    col = 0
+    for t, u, v, n0, n in srcs:
+        w = xh.new_empty(u.numel(), n)
+        ext.reconstruct_had_slice(w, t, u, v[n0:], t.shape[-1] // 16, False, True, n0)
+        ext.hgemm_recon(xh, w, y[:, col : col + n])
+        del w  # free it before the next source allocates
+        col += n
+    return y.to(x.dtype)
+
+
 def _exl3_gemm(
     x: torch.Tensor,
     trellis: list[torch.Tensor],
@@ -185,6 +208,8 @@ def _exl3_gemm(
     """
     import exllamav3_ext as ext
 
+    if x.shape[0] >= _REBUILD_MIN_ROWS:
+        return _rebuild_gemm(x, trellis, suh, svh, fused_widths)
     # The tile GEMM needs its whole grid co-resident; leave SMs for NCCL kernels.
     sms = ext.g_get_num_sms(x.device.index) - _NCCL_SMS
     bf16 = x.dtype == torch.bfloat16 and x.shape[0] >= bf16_min_rows
