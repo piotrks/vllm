@@ -258,6 +258,7 @@ def test_column_parallel_rank_keeps_its_output_blocks():
     (part,) = _loaded_parts(method, layer, [(None, full)])
 
     assert torch.equal(part.trellis.cpu(), full["trellis"][:, 16:32])
+    assert part.trellis.is_contiguous()  # the kernel reads it densely
     assert torch.equal(part.svh.cpu(), torch.arange(256, 512, dtype=torch.float16))
     assert torch.equal(part.suh.cpu(), full["suh"])
 
