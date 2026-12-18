@@ -22,6 +22,7 @@ from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.exl3 import (
     Exl3Config,
     Exl3LinearMethod,
+    Exl3LMHeadMethod,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -31,33 +32,44 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 # Checkpoint-style names (Qwen3.8-Flash-Next-4.05bpw headers).
 CKPT = "model.language_model."
 L0 = CKPT + "layers.0."
+L3 = CKPT + "layers.3."
 TRELLIS_MODULES = {
-    L0 + "self_attn.q_proj",
-    L0 + "self_attn.k_proj",
-    L0 + "self_attn.v_proj",
-    L0 + "self_attn.o_proj",
-    L0 + "self_attn.indexer.index_qk_proj",
+    L0 + "linear_attn.in_proj_qkv",
+    L0 + "linear_attn.in_proj_z",
+    L0 + "linear_attn.out_proj",
     L0 + "mlp.shared_expert.gate_proj",
     L0 + "mlp.shared_expert.up_proj",
     L0 + "mlp.shared_expert.down_proj",
+    L3 + "self_attn.q_proj",
+    L3 + "self_attn.k_proj",
+    L3 + "self_attn.v_proj",
+    L3 + "self_attn.o_proj",
+    L3 + "self_attn.indexer.index_qk_proj",
     "mtp.layers.0.self_attn.q_proj",
     "mtp.layers.0.self_attn.k_proj",
     "mtp.layers.0.self_attn.v_proj",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj",
+    "mtp.layers.0.mlp.shared_expert.gate_proj",
+    "mtp.layers.0.mlp.shared_expert.up_proj",
+    "mtp.fc_embedding",
     "mtp.fc_hidden",
     "lm_head",
 }
 PACKED = {
     "qkv_proj": ["q_proj", "k_proj", "v_proj"],
     "gate_up_proj": ["gate_proj", "up_proj"],
+    "kv_proj": ["key_proj", "value_proj"],
     "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
     "in_proj_ba": ["in_proj_b", "in_proj_a"],
 }
 QCFG = {"quant_method": "exl3", "bits": 4.05, "head_bits": 6, "codebook": "mul1"}
+# vLLM module prefixes of Qwen4ExpForConditionalGeneration.
+LM = "language_model."
 
 
-def make_config():
+def make_config(modules=TRELLIS_MODULES):
     assert isinstance(Exl3Config.from_config(QCFG), Exl3Config)
-    cfg = Exl3Config(TRELLIS_MODULES)
+    cfg = Exl3Config(modules)
     cfg.packed_modules_mapping = PACKED
     return cfg
 
@@ -66,45 +78,99 @@ def fake(cls):
     return object.__new__(cls)
 
 
-def test_config_parses_and_routes_by_trellis():
+def test_config_parses_and_routes_qfn_modules_by_trellis():
     assert get_quantization_config("exl3") is Exl3Config
     cfg = make_config()
     quantized = [
-        (QKVParallelLinear, "model.layers.0.self_attn.qkv_proj"),
-        (RowParallelLinear, "model.layers.0.self_attn.o_proj"),
-        (ReplicatedLinear, "model.layers.0.self_attn.indexer.index_qk_proj"),
-        (MergedColumnParallelLinear, "model.layers.0.mlp.shared_expert.gate_up_proj"),
-        (QKVParallelLinear, "mtp.layers.0.self_attn.qkv_proj"),
-        (ColumnParallelLinear, "mtp.fc_hidden"),
-        (ParallelLMHead, "lm_head"),
+        (QKVParallelLinear, LM + "model.layers.3.self_attn.qkv_proj"),
+        (RowParallelLinear, LM + "model.layers.3.self_attn.o_proj"),
+        (ReplicatedLinear, LM + "model.layers.3.self_attn.indexer.index_qk_proj"),
+        (MergedColumnParallelLinear, LM + "model.layers.0.linear_attn.in_proj_qkvz"),
+        (RowParallelLinear, LM + "model.layers.0.linear_attn.out_proj"),
+        (
+            MergedColumnParallelLinear,
+            LM + "model.layers.0.mlp.shared_expert.gate_up_proj",
+        ),
+        (RowParallelLinear, LM + "model.layers.0.mlp.shared_expert.down_proj"),
+        (QKVParallelLinear, "model.layers.3.self_attn.qkv_proj"),
     ]
     for cls, prefix in quantized:
         method = cfg.get_quant_method(fake(cls), prefix)
         assert isinstance(method, Exl3LinearMethod), prefix
+    head = cfg.get_quant_method(fake(ParallelLMHead), LM + "lm_head")
+    assert isinstance(head, Exl3LMHeadMethod)
 
 
-def test_layer_without_trellis_stays_unquantized():
+def test_modules_without_trellis_stay_unquantized():
     cfg = make_config()
     plain = [
-        (ReplicatedLinear, "model.layers.0.mlp.gate"),
-        (ReplicatedLinear, "model.layers.0.mlp.shared_expert_gate"),
-        (ReplicatedLinear, "model.layers.0.mlp_hyper_connection.hc_proj"),
-        (ReplicatedLinear, "mtp.layers.0.mlp.gate"),
-        (MergedColumnParallelLinear, "model.layers.0.linear_attn.in_proj_ba"),
+        (ReplicatedLinear, LM + "model.layers.0.mlp.gate"),
+        (ReplicatedLinear, LM + "model.layers.0.mlp.shared_expert_gate"),
+        (ReplicatedLinear, LM + "model.layers.0.mlp_hyper_connection.hc_proj"),
+        (ReplicatedLinear, LM + "model.layers.0.attn_hyper_connection.hc_proj"),
+        (MergedColumnParallelLinear, LM + "model.layers.0.ple.kv_proj"),
+        (ReplicatedLinear, LM + "model.layers.0.ple.key_proj"),
+        (MergedColumnParallelLinear, LM + "model.layers.0.linear_attn.in_proj_ba"),
         (LinearBase, "visual.blocks.0.attn.qkv"),
+        (QKVParallelLinear, LM + "model.layers.0.self_attn.qkv_proj"),
     ]
     for cls, prefix in plain:
         method = cfg.get_quant_method(fake(cls), prefix)
         assert isinstance(method, UnquantizedLinearMethod), prefix
-    embed = cfg.get_quant_method(fake(ParallelLMHead), "model.embed_tokens")
-    assert isinstance(embed, UnquantizedEmbeddingMethod)
+    embed = cfg.get_quant_method(fake(ParallelLMHead), LM + "model.embed_tokens")
+    assert type(embed) is UnquantizedEmbeddingMethod
 
 
-def test_routed_experts_not_supported():
-    with pytest.raises(NotImplementedError):
-        make_config().get_quant_method(
-            fake(RoutedExperts), "model.layers.0.mlp.experts"
-        )
+def test_mtp_modules_route_after_draft_layer_remap():
+    from vllm.models.qwen4_exp.nvidia.mtp import _remap_quantized_layers
+
+    cfg = make_config()
+    cfg.quantized_layers = _remap_quantized_layers(cfg.quantized_layers, 48)
+    quantized = [
+        (QKVParallelLinear, "mtp.layers.48.self_attn.qkv_proj"),
+        (ReplicatedLinear, "mtp.layers.48.self_attn.indexer.index_qk_proj"),
+        (
+            MergedColumnParallelLinear,
+            "mtp.layers.48.mlp.shared_expert.gate_up_proj",
+        ),
+        (ColumnParallelLinear, "mtp.fc_embedding"),
+        (ColumnParallelLinear, "mtp.fc_hidden"),
+    ]
+    for cls, prefix in quantized:
+        method = cfg.get_quant_method(fake(cls), prefix)
+        assert isinstance(method, Exl3LinearMethod), prefix
+    for prefix in (
+        "mtp.layers.48.self_attn.o_proj",
+        "mtp.layers.0.self_attn.qkv_proj",
+    ):
+        method = cfg.get_quant_method(fake(RowParallelLinear), prefix)
+        assert isinstance(method, UnquantizedLinearMethod), prefix
+
+
+def test_mtp_names_do_not_quantize_main_layers():
+    cfg = make_config({f"mtp.layers.0.self_attn.{p}_proj" for p in "qkv"})
+    method = cfg.get_quant_method(
+        fake(QKVParallelLinear), LM + "model.layers.0.self_attn.qkv_proj"
+    )
+    assert isinstance(method, UnquantizedLinearMethod)
+
+
+def test_routed_experts_use_exl3_moe_method(monkeypatch):
+    class FakeMoEMethod:
+        def __init__(self, quant_config, moe):
+            self.args = (quant_config, moe)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.layers.quantization.exl3_moe",
+        types.SimpleNamespace(Exl3MoEMethod=FakeMoEMethod),
+    )
+    cfg = make_config()
+    layer = fake(RoutedExperts)
+    layer.moe_config = object()
+    method = cfg.get_quant_method(layer, LM + "model.layers.0.mlp.experts")
+    assert isinstance(method, FakeMoEMethod)
+    assert method.args == (cfg, layer.moe_config)
 
 
 def _new_layer(method, in_f, out_sizes, **kw):
@@ -171,3 +237,47 @@ def test_apply_runs_each_part_and_concatenates(monkeypatch):
     assert out.dtype == torch.bfloat16 and out.shape == (3, 256)
     assert out[:, :128].eq(1).all() and out[:, 128:].eq(2).all()
     assert calls == [(False, True), (False, True)]
+
+
+def test_lm_head_trellis_is_reconstructed_to_bf16_weight(monkeypatch):
+    in_f, out_f, k = 128, 256, 4
+    rows = torch.arange(in_f).unsqueeze(1) % 7
+    cols = torch.arange(out_f).unsqueeze(0) % 5
+    expected = (rows - cols).T.to(torch.bfloat16)
+    calls = []
+
+    def reconstruct_had_slice(w, trellis, suh, svh, K, mcg, mul1, n_offset):
+        calls.append((tuple(w.shape), w.dtype, K, mcg, mul1, n_offset))
+        w.copy_((rows - cols).to(torch.float16))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "exllamav3_ext",
+        types.SimpleNamespace(reconstruct_had_slice=reconstruct_had_slice),
+    )
+    method = Exl3LMHeadMethod()
+    assert isinstance(method, UnquantizedEmbeddingMethod)
+    layer = torch.nn.Module()
+    method.create_weights(layer, in_f, [out_f], in_f, out_f, torch.bfloat16)
+    assert layer.weight.numel() == 0  # filled at load, not expected from the ckpt
+    _load(layer, None, _shard_tensors(in_f, out_f, k, 1))
+    method.process_weights_after_loading(layer)
+    assert calls == [((in_f, out_f), torch.float16, k, False, True, 0)]
+    assert layer.weight.dtype == torch.bfloat16
+    assert layer.weight.shape == (out_f, in_f)
+    assert torch.equal(layer.weight, expected)
+    assert not hasattr(layer, "trellis")
+
+
+def test_gemm_custom_op_has_fake_impl_for_torch_compile():
+    from torch._subclasses import FakeTensorMode
+
+    with FakeTensorMode():
+        x = torch.empty(3, 32, dtype=torch.float16)
+        trellis, suh, svh = (
+            torch.empty(2, 8, 64, dtype=torch.int16),
+            torch.empty(32, dtype=torch.float16),
+            torch.empty(128, dtype=torch.float16),
+        )
+        y = torch.ops.vllm.exl3_gemm(x, trellis, suh, svh)
+    assert y.shape == (3, 128) and y.dtype == torch.float16
