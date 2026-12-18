@@ -3,6 +3,7 @@
 
 import vllm.envs as envs
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 
@@ -26,6 +27,7 @@ class AsyncScheduler(Scheduler):
         structured_output_spec_decode = (
             scheduler_output.has_structured_output_spec_decode
         )
+        decodes = []
         for req_id in scheduler_output.num_scheduled_tokens:
             request = self.requests[req_id]
             if request.is_prefill_chunk:
@@ -53,6 +55,17 @@ class AsyncScheduler(Scheduler):
             # Set the next step index in which this request is eligible to be
             # scheduled for decode (for PP microbatching).
             request.next_decode_eligible_step = self.current_step + self.decode_stagger
+            if not self._needs_no_more_steps(request):
+                decodes.append(request)
+
+        # Spread decodes evenly over the in-flight batches: requests beyond an
+        # even share of this step wait one more step and join the next batch.
+        num_decoding = sum(
+            not r.is_prefill_chunk and not self._needs_no_more_steps(r)
+            for r in self.running
+        )
+        for request in decodes[cdiv(num_decoding, self.decode_stagger) :]:
+            request.next_decode_eligible_step += 1
 
         scheduler_output.pending_structured_output_tokens = (
             pending_structured_output_tokens
