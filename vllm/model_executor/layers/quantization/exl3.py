@@ -46,8 +46,8 @@ _HAD_BLOCK = 128
 _NCCL_SMS = 8
 # bf16 IO per (major, minor), from GPU A/B benches: (min rows for exl3_gemm, coop MoE).
 # Fewer rows may take the fp32 GEMV, which reads fp16 only and beats bf16 IO there.
-# sm_86 coop MoE is slower with bf16 IO. Other archs keep the fp16 casts.
-_BF16_IO = {(8, 6): (5, False), (8, 9): (5, True)}
+# Other archs keep the fp16 casts.
+_BF16_IO = {(8, 6): (5, True), (8, 9): (5, True)}
 _NO_BF16_IO = (sys.maxsize, False)
 _TILE = 16
 # Per tensor: (dim, elements per index) on the input and the output side.

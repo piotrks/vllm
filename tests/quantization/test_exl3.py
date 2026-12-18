@@ -404,7 +404,7 @@ def test_apply_casts_to_fp16_unless_bf16_io_tile_gemm(monkeypatch, cap, rows, wa
 @pytest.mark.parametrize(
     "has_bf16_io, device, cap, want",
     [
-        (True, "cuda:0", (8, 6), (5, False)),
+        (True, "cuda:0", (8, 6), (5, True)),
         (True, "cuda:0", (8, 9), (5, True)),
         (True, "cuda:0", (12, 0), exl3._NO_BF16_IO),  # unknown arch: casts
         (False, "cuda:0", (8, 9), exl3._NO_BF16_IO),  # old ext: casts
