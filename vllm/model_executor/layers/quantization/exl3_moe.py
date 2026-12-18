@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """EXL3 routed experts, run by `exllamav3_ext.exl3_moe`.
 
-Same limits as `exl3.py`: SM86/89, tensor_parallel_size == 1, mul1 codebook.
+Same limits as `exl3.py`: SM86/89, mul1 codebook. Experts are never cut:
+TP > 1 needs expert parallel, where each rank holds whole experts.
 Each expert keeps its own tensors; the kernel reads them through pointer tables.
 """
 
@@ -42,7 +43,9 @@ class Exl3MoEMethod(FusedMoEMethodBase):
     def __init__(self, quant_config: Exl3Config, moe: FusedMoEConfig) -> None:
         super().__init__(moe)
         if moe.tp_size != 1:
-            raise NotImplementedError("EXL3 supports tensor_parallel_size == 1 only")
+            raise NotImplementedError(
+                "EXL3 MoE does not split experts: use --enable-expert-parallel"
+            )
         self.quant_config = quant_config
 
     def create_weights(
@@ -65,7 +68,9 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             local = layer._map_global_expert_id_to_local_expert_id(expert_id)
             if local == -1:
                 return False if return_success else None
-            layer.exl3_experts[local][_PROJ[shard_id], param.exl3_tensor] = loaded_weight
+            layer.exl3_experts[local][_PROJ[shard_id], param.exl3_tensor] = (
+                loaded_weight
+            )
             return True if return_success else None
 
         for prefix in ("w13", "w2"):
@@ -97,9 +102,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 )
             if any(int(e[proj, "mul1"]) == 0 for e in layer.exl3_experts):
                 raise NotImplementedError("EXL3 MoE supports the mul1 codebook only")
-            ks[proj] = {
-                e[proj, "trellis"].shape[-1] // 16 for e in layer.exl3_experts
-            }
+            ks[proj] = {e[proj, "trellis"].shape[-1] // 16 for e in layer.exl3_experts}
             if len(ks[proj]) != 1:
                 raise NotImplementedError(f"EXL3 {proj}: experts differ in bitrate")
         for name in _TENSORS:
