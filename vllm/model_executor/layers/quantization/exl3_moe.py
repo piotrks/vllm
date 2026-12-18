@@ -178,6 +178,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             ids = torch.where(ids < 0, ids, layer.expert_map[ids.clamp(min=0)])
         local = torch.where((ids < 0) | (ids >= n), n, ids)  # n = not local
         order = local.argsort()
+        pick = order  # flat (token, k) index of each sorted row
         key = local[order]
         tok = order // topk
         wgt = topk_weights.reshape(-1).to(torch.float16)[order]
@@ -190,14 +191,17 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             rank = torch.where(key == n, 0, rank)  # padding stays in tile 0
             key = rank // _ROW_CAP * (n + 1) + key
             order = key.argsort()
-            key, tok, wgt = key[order], tok[order], wgt[order]
+            key, tok, wgt, pick = key[order], tok[order], wgt[order], pick[order]
         counts = torch.zeros(tiles * (n + 1), dtype=torch.long, device=dev)
         counts = counts.scatter_add_(0, key, torch.ones_like(key)).view(tiles, n + 1)
         per_tile = counts.sum(1)
         starts = per_tile.cumsum(0) - per_tile
         pos = torch.arange(rows, device=dev)
         xh = x.contiguous().to(torch.float16)
-        out = torch.zeros(tokens, hidden, dtype=torch.float32, device=dev)
+        # Each sorted row owns a slot, summed per token in fixed k order (the kernel's
+        # own scatter-add arrives in a random order, so it is not repeatable)
+        slots = torch.zeros(rows, hidden, dtype=torch.float32, device=dev)
+        out = torch.empty(tokens, hidden, dtype=torch.float32, device=dev)
         temps = _get_temps(dev, layer.exl3_hidden, layer.exl3_inter)
         kg, ku, kd = layer.exl3_ks
         for t in range(tiles):
@@ -205,12 +209,17 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             if tiles > 1:
                 idx = (starts[t] + pos).clamp(max=rows - 1)
                 tok_t, wgt_t = tok[idx], wgt[idx]
+            base = starts[t] + counts[t].cumsum(0) - counts[t]
             ext.exl3_moe(
                 xh, out, counts[t], tok_t, wgt_t, *temps,
                 _ACT_SILU, kg, ku, kd, *layer.exl3_ptrs,
                 False, True, False, True, False, True,
-                0.0, 0.0, -1, None, None, 1, _ROW_CAP, 16, None,
+                0.0, 0.0, -1, slots, base, 1, _ROW_CAP, 16, None,
             )  # fmt: skip
+        slot = torch.empty_like(pick).scatter_(0, pick, pos).view(tokens, topk)
+        out = slots[slot[:, 0]]
+        for k in range(1, topk):
+            out += slots[slot[:, k]]
         return out.to(x.dtype)
 
     @staticmethod
