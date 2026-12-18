@@ -26,3 +26,29 @@ RUN g++ -O2 -std=c++20 -shared -fPIC -DPy_LIMITED_API=0x030B0000 \
       -I/usr/include/python3.14 /tmp/fs_io/fs_io.cpp /tmp/fs_io/fs_io_spans.cpp \
       -o ${VLLM_DIR}/fs_io_C.abi3.so -lpthread \
     && rm -rf /tmp/fs_io
+
+# + upstream PR #69979 (pinned-host TP2 all-reduce, opt-in via
+# VLLM_ALLREDUCE_USE_PINNED_HOST=1). Its kernel is built here as a standalone
+# .so (the thin image cannot rebuild _C_stable_libtorch). Extra archive files:
+#   vllm/_custom_ops.py vllm/envs.py vllm/distributed/parallel_state.py \
+#   vllm/distributed/device_communicators/cuda_communicator.py \
+#   vllm/distributed/device_communicators/pinned_host_all_reduce.py \
+#   vllm/v1/executor/cuda_checkpoint_executor.py \
+#   csrc/pinned_host_all_reduce.cu csrc/torch_utils.h \
+#   csrc/custom_collective_common.cuh
+COPY vllm/_custom_ops.py vllm/envs.py ${VLLM_DIR}/
+COPY vllm/distributed/parallel_state.py ${VLLM_DIR}/distributed/
+COPY vllm/distributed/device_communicators/cuda_communicator.py \
+     vllm/distributed/device_communicators/pinned_host_all_reduce.py \
+     ${VLLM_DIR}/distributed/device_communicators/
+COPY vllm/v1/executor/cuda_checkpoint_executor.py ${VLLM_DIR}/v1/executor/
+COPY csrc/pinned_host_all_reduce.cu csrc/torch_utils.h csrc/custom_collective_common.cuh /tmp/phar/
+RUN T=/usr/local/lib/python3.14/dist-packages/torch \
+    && nvcc -O3 -std=c++20 --shared -Xcompiler -fPIC --expt-relaxed-constexpr \
+      -DUSE_CUDA -DTORCH_TARGET_VERSION=0x020B000000000000ULL \
+      -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 \
+      -I/tmp/phar -I$T/include -I$T/include/torch/csrc/api/include \
+      -I/usr/include/python3.14 /tmp/phar/pinned_host_all_reduce.cu \
+      -o ${VLLM_DIR}/_pinned_host_ar_C.abi3.so \
+      -L$T/lib -ltorch -ltorch_cpu -ltorch_cuda -lc10 -lcudart \
+    && rm -rf /tmp/phar
