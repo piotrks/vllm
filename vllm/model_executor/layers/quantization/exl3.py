@@ -258,5 +258,6 @@ class Exl3LMHeadMethod(UnquantizedEmbeddingMethod):
         ext.reconstruct_had_slice(
             w, part.trellis, part.suh, part.svh, part.K, False, True, 0
         )
-        layer.weight = Parameter(w.t().to(layer.weight.dtype), requires_grad=False)
+        w = w.t().to(layer.weight.dtype, memory_format=torch.contiguous_format)
+        layer.weight = Parameter(w, requires_grad=False)
         super().process_weights_after_loading(layer)
