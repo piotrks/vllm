@@ -9,7 +9,6 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe import RoutedExperts
-from vllm.model_executor.layers.quantization import exl3
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
@@ -19,7 +18,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
-from vllm.model_executor.layers.quantization import get_quantization_config
+from vllm.model_executor.layers.quantization import exl3, get_quantization_config
 from vllm.model_executor.layers.quantization.exl3 import (
     Exl3Config,
     Exl3LinearMethod,
@@ -261,6 +260,21 @@ def test_column_parallel_rank_keeps_its_output_blocks():
     assert part.trellis.is_contiguous()  # the kernel reads it densely
     assert torch.equal(part.svh.cpu(), torch.arange(256, 512, dtype=torch.float16))
     assert torch.equal(part.suh.cpu(), full["suh"])
+
+
+def test_dropped_layer_is_freed_without_the_cycle_collector():
+    """A dropped head (MTP drafter's lm_head) must free its memory at `del`."""
+    import gc
+    import weakref
+
+    layer = _new_layer(Exl3LinearMethod(make_config()), 128, [256], full_out=512)
+    ref = weakref.ref(layer)
+    gc.disable()
+    try:
+        del layer
+        assert ref() is None
+    finally:
+        gc.enable()
 
 
 def test_row_parallel_rank_keeps_its_input_blocks():

@@ -71,7 +71,12 @@ def _shard_order(shard_id) -> int:
 
 
 def _rank_slice(
-    w: torch.Tensor, dim: int, unit: int, local_sizes: list[int], layer
+    w: torch.Tensor,
+    dim: int,
+    unit: int,
+    local_sizes: list[int],
+    tp_rank: int,
+    tp_size: int,
 ) -> torch.Tensor:
     """This rank's part of `w` along `dim`, `w` being the full checkpoint tensor
     of consecutive sub-shards whose local sizes are `local_sizes`.
@@ -85,7 +90,7 @@ def _rank_slice(
     if full % local:
         raise ValueError(f"EXL3 tensor of size {full} has no shard of size {local}")
     ratio = full // local
-    slot = layer.tp_rank * ratio // layer.tp_size
+    slot = tp_rank * ratio // tp_size
     pieces, offset = [], 0
     for size in local_sizes:
         start = offset + slot * size
@@ -147,18 +152,22 @@ def _register_stash(layer: torch.nn.Module, tp_split: bool = False) -> None:
     """Add empty params that collect the checkpoint tensors per shard id.
 
     With `tp_split`, each tensor keeps only this rank's slice; the layer must
-    hold `exl3_input_size` and `exl3_output_sizes` (local sizes).
+    hold `exl3_input_size` and `exl3_output_sizes` (local sizes). The loaders
+    capture plain values, not `layer`: a cycle would keep a dropped layer alive.
     """
+    if tp_split:
+        tp = (layer.tp_rank, layer.tp_size)
+        in_size, out_sizes = layer.exl3_input_size, layer.exl3_output_sizes
     for name in _TENSORS:
         param = Parameter(torch.empty(0), requires_grad=False)
         shards: dict = {}
 
         def weight_loader(param, w, shard_id=None, shards=shards, name=name):
             if tp_split and name in _IN_DIM:
-                w = _rank_slice(w, *_IN_DIM[name], [layer.exl3_input_size], layer)
+                w = _rank_slice(w, *_IN_DIM[name], [in_size], *tp)
             if tp_split and name in _OUT_DIM:
-                sizes = [layer.exl3_output_sizes[i] for i in _shard_indices(shard_id)]
-                w = _rank_slice(w, *_OUT_DIM[name], sizes, layer)
+                sizes = [out_sizes[i] for i in _shard_indices(shard_id)]
+                w = _rank_slice(w, *_OUT_DIM[name], sizes, *tp)
             shards[shard_id] = w
 
         set_weight_attrs(param, {"weight_loader": weight_loader, "shards": shards})
