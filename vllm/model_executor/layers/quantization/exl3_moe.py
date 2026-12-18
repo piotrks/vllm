@@ -13,7 +13,7 @@ from torch.nn.parameter import Parameter
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import set_weight_attrs
-from vllm.model_executor.layers.quantization.exl3 import Exl3Config
+from vllm.model_executor.layers.quantization.exl3 import Exl3Config, ext_bf16_io
 
 _TENSORS = ("trellis", "suh", "svh", "mul1")
 _PROJ = {"w1": "gate", "w3": "up", "w2": "down"}
@@ -141,6 +141,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             first["down", "trellis"].shape[1] * 16,
         )
         layer.exl3_range = self._local_range(layer)
+        layer.exl3_bf16_io = ext_bf16_io()
 
     @staticmethod
     def _local_range(layer: torch.nn.Module) -> tuple[int, int] | None:
@@ -232,13 +233,16 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         scratch = _get_coop_scratch(
             x.device, layer.exl3_hidden, layer.exl3_dims, topk_ids.shape[-1]
         )
+        # bf16 IO: the kernel reads bf16 x, int32 ids, fp32 weights and writes bf16
+        bf16 = layer.exl3_bf16_io and x.dtype == torch.bfloat16
+        out = x.new_empty(x.shape) if bf16 else scratch[-1][:tokens]
         ext.exl3_moe_coop(
-            x.contiguous().to(torch.float16),
-            topk_ids.long().contiguous(),
-            topk_weights.to(torch.float16).contiguous(),
+            x.contiguous() if bf16 else x.contiguous().to(torch.float16),
+            topk_ids.contiguous() if bf16 else topk_ids.long().contiguous(),
+            topk_weights.float().contiguous() if bf16
+            else topk_weights.to(torch.float16).contiguous(),
             *layer.exl3_range, layer.exl3_dims[0], *layer.exl3_ptrs,
             None, None, None, kg, ku, kd, False, True,
-            _ACT_SILU, 0.0, 0.0, True, *scratch[:-1], scratch[-1][:tokens],
-            None, None,
+            _ACT_SILU, 0.0, 0.0, True, *scratch[:-1], out, None, None,
         )  # fmt: skip
-        return scratch[-1][:tokens].to(x.dtype, copy=True)
+        return out if bf16 else out.to(x.dtype, copy=True)

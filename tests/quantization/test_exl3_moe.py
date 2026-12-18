@@ -243,6 +243,22 @@ def test_decode_batch_runs_coop_with_ep_range(coop):
     assert out.shape == x.shape and out.dtype == x.dtype
 
 
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float16])
+def test_bf16_io_ext_takes_router_dtypes_and_writes_bf16(coop, x_dtype):
+    sys.modules["exllamav3_ext"].HAS_BF16_IO = True
+    method, layer, _ = coop_layer()
+    x = torch.zeros(2, HIDDEN, dtype=x_dtype)
+    out = run_apply(method, layer, x, *route(2, [[0, 1], [2, 3]]))
+    (call,) = coop.coop_calls
+    native = x_dtype == torch.bfloat16  # the kernel writes bf16 or fp32, not fp16
+    assert call[0].dtype == x_dtype
+    assert call[SEL].dtype == (torch.int32 if native else torch.long)
+    assert call[RW].dtype == (torch.float32 if native else torch.float16)
+    assert call[OUT].dtype == (torch.bfloat16 if native else torch.float32)
+    assert (call[OUT] is out) == native  # bf16: no copy out of the scratch
+    assert out.shape == x.shape and out.dtype == x_dtype
+
+
 def test_decode_without_ep_filters_every_expert(coop):
     method, layer, _ = coop_layer()
     x = torch.zeros(1, HIDDEN, dtype=torch.float16)

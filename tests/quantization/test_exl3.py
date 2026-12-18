@@ -371,6 +371,28 @@ def test_apply_runs_each_part_and_concatenates(monkeypatch):
     assert calls == [(False, True, 74), (False, True, 74)]
 
 
+@pytest.mark.parametrize("bf16_io", [False, True])
+def test_apply_casts_to_fp16_only_without_bf16_io(monkeypatch, bf16_io):
+    io = []
+
+    def exl3_gemm(x, trellis, y, suh, xh, svh, shape, mcg, mul1, sms):
+        io.append((x.dtype, y.dtype))
+        return 0
+
+    ext = types.SimpleNamespace(exl3_gemm=exl3_gemm, g_get_num_sms=lambda dev: 82)
+    if bf16_io:
+        ext.HAS_BF16_IO = True
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", ext)
+    method = Exl3LinearMethod(make_config())
+    layer = _new_layer(method, 32, [128])
+    _load(layer, 0, _shard_tensors(32, 128, 4, 1))
+    method.process_weights_after_loading(layer)
+    out = method.apply(layer, torch.ones(3, 32, dtype=torch.bfloat16))
+    assert out.dtype == torch.bfloat16 and out.shape == (3, 128)
+    want = torch.bfloat16 if bf16_io else torch.float16
+    assert io == [(want, want)]
+
+
 def test_lm_head_trellis_is_reconstructed_to_bf16_weight(monkeypatch):
     in_f, out_f, k = 128, 256, 4
     rows = torch.arange(in_f).unsqueeze(1) % 7
