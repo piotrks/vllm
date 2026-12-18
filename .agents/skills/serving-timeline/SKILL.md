@@ -1,12 +1,17 @@
 ---
 name: serving-timeline
-description: "Find what limits vLLM serving speed by drawing a timeline: what every GPU rank does, when, for how long and how often, over several engine steps and every request phase. Use when serving is slower than expected, when choosing what to optimize next, when comparing two setups step by step, when long prompts or lost prefix cache delay the first token, or when GPUs wait on each other (TP/PP), on the CPU, or on KV transfers. Not for timing one kernel (kernel-microbenchmark) or one forward pass (model-microbenchmark)."
+description: "Find what limits vLLM serving speed by drawing a timeline: what every GPU rank does, when, for how long and how often, over several engine steps and every request phase. Use when serving is slower than expected, when choosing what to optimize next, when comparing two setups step by step, when long prompts or lost prefix cache delay the first token, or when GPUs wait on each other (TP/PP), on the CPU, or on KV transfers. Also maps where weights, KV cache and lookup tables live (VRAM, RAM, NVMe), to fit a bigger model or longer context. Not for timing one kernel (kernel-microbenchmark) or one forward pass (model-microbenchmark)."
 ---
 
 # Serving Timeline
 
 A table of kernel totals shows what is big. Only a **timeline** shows who waits
 for whom, and speeding up work that nobody waits for changes nothing.
+
+Time is one half of the map, place is the other. To fit a bigger model or a longer
+context, or when a wait leads to RAM or disk, follow [placement.md](placement.md): it
+sizes every data object, names its tier and prices a move. If fitting is the only
+question, start there.
 
 Label every number you report: **measured** (name the trace and the number of
 steps), **estimated**, or **unknown**.
@@ -33,7 +38,8 @@ token, and read every field that streams text, reasoning included. Find the caus
 of a mismatch before you optimize anything.
 
 Record what the numbers depend on: KV cache size, GPU memory reserved but not
-allocated, GPU clocks and power limits, free host RAM, other load on the host. Two
+allocated, GPU clocks and power limits, free host RAM, how much of each file read
+while serving is in the page cache (`scripts/placement_map.py`), other load. Two
 setups are comparable only when these match or the difference is stated.
 
 Done when every hop has a time or the word unseen, and the totals reconcile.
@@ -177,7 +183,8 @@ size, a return time and a share of its stored bytes that was read back.
   overlap the preparation.
 - Many launches of a few microseconds each: the fixed cost per launch dominates,
   so merge them.
-- Pace rank idle: look at what the CPU does in that gap.
+- Pace rank idle: look at what the CPU does in that gap. Idle just before a
+  host-to-GPU copy means the data came late: check its tier in `placement.md`.
 - A faster pace rank helps only until the next rank sets the pace. Name that rank
   and the gain at which it takes over.
 - With speculative decoding, tokens/s = accepted tokens per step / step time.
