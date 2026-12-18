@@ -1,0 +1,33 @@
+# Rig-only: live hc-argmax image + EXL3 quantization (exl3.py, exl3_moe.py,
+# qwen4_exp PLE n-gram changes) + the exllamav3_ext CUDA extension compiled
+# for sm_86/sm_89 against the image's torch (the prebuilt exllamav3 wheel is
+# cu128/torch 2.9, ABI-incompatible). Never goes upstream. Build (legacy
+# builder: exllamav3 sources go into the context dir; MAX_JOBS caps ninja,
+# run niced when a live server shares the box):
+#   D=$(mktemp -d) && git archive HEAD docker/Dockerfile.rig-exl3 \
+#     $(git diff --name-only 18ac6161e0..HEAD -- vllm/) | tar -x -C $D && \
+#   git -C ~/workspace/exllamav3 archive --prefix=exllamav3/ HEAD \
+#     setup.py pyproject.toml exllamav3 | tar -x -C $D && \
+#   nice docker build -f $D/docker/Dockerfile.rig-exl3 -t vllm-rig:v0.35.0-exl3 $D
+FROM vllm-rig:v0.35.0-hc-argmax
+
+ARG VLLM_DIR=/usr/local/lib/python3.14/dist-packages/vllm
+ARG MAX_JOBS=6
+COPY vllm/model_executor/layers/quantization/__init__.py \
+     vllm/model_executor/layers/quantization/exl3.py \
+     vllm/model_executor/layers/quantization/exl3_moe.py \
+     ${VLLM_DIR}/model_executor/layers/quantization/
+COPY vllm/models/qwen4_exp/common/ngram_embedding.py ${VLLM_DIR}/models/qwen4_exp/common/
+COPY vllm/models/qwen4_exp/nvidia/host_staged_embedding.py \
+     vllm/models/qwen4_exp/nvidia/ngram_embedding.py \
+     ${VLLM_DIR}/models/qwen4_exp/nvidia/
+
+# Image ships cusparse/cusolver headers only under nvidia/cu13 (torch's
+# ATen/cuda headers include them).
+COPY exllamav3 /tmp/exl3/
+RUN cd /tmp/exl3 \
+    && CPATH=/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include \
+       TORCH_CUDA_ARCH_LIST="8.6;8.9" MAX_JOBS=${MAX_JOBS} \
+       python3 setup.py build_ext --build-lib /tmp/exl3-out \
+    && cp /tmp/exl3-out/exllamav3_ext*.so /usr/local/lib/python3.14/dist-packages/ \
+    && rm -rf /tmp/exl3 /tmp/exl3-out
