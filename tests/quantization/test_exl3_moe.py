@@ -8,6 +8,7 @@ import types
 import pytest
 import torch
 
+from vllm.model_executor.layers.quantization import exl3_moe
 from vllm.model_executor.layers.quantization.exl3 import Exl3Config
 from vllm.model_executor.layers.quantization.exl3_moe import Exl3MoEMethod
 
@@ -16,17 +17,23 @@ PROJ_SHARD = {"gate": "w1", "up": "w3", "down": "w2"}
 PROJ_SHAPE = {"gate": (HIDDEN, INTER), "up": (HIDDEN, INTER), "down": (INTER, HIDDEN)}
 COUNT, TOKEN, WEIGHT = 2, 3, 4  # exl3_moe positional args
 PTR_TABLES = {"gate": 13, "up": 16, "down": 19}  # (trellis, suh, svh) from here
+# exl3_moe_coop positional args
+SEL, RW, MIN_E, MAX_E, HI, COOP_TABLES, SCRATCH, OUT = 1, 2, 3, 4, 5, 6, 27, 34
 
 
 class FakeExt:
     def __init__(self):
         self.calls = []
+        self.coop_calls = []
 
     def exl3_moe_max_concurrency(self, device):
         return 2
 
     def exl3_moe(self, *args):
         self.calls.append(tuple(a.clone() if torch.is_tensor(a) else a for a in args))
+
+    def exl3_moe_coop(self, *args):
+        self.coop_calls.append(args)
 
 
 @pytest.fixture
@@ -35,9 +42,17 @@ def ext(monkeypatch):
     module = types.ModuleType("exllamav3_ext")
     module.exl3_moe_max_concurrency = fake.exl3_moe_max_concurrency
     module.exl3_moe = fake.exl3_moe
+    module.exl3_moe_coop = fake.exl3_moe_coop
     monkeypatch.setitem(sys.modules, "exllamav3_ext", module)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(exl3_moe, "_COOP_ROWS", 0)  # tests below cover exl3_moe
     return fake
+
+
+@pytest.fixture
+def coop(ext, monkeypatch):
+    monkeypatch.setattr(exl3_moe, "_COOP_ROWS", 32)
+    return ext
 
 
 def expert_tensors(proj, tag):
@@ -200,3 +215,67 @@ def test_padded_prefill_routes_every_real_token(ext):
             start += count[e]
     for e in range(4):
         assert sorted(seen[e]) == list(range(real))
+
+
+def coop_layer(expert_map=None):
+    n = 4 if expert_map is None else int((expert_map >= 0).sum())
+    method, layer = new_layer(4, expert_map)
+    held = load_experts(layer, [2, 3] if expert_map is not None else range(n))
+    method.process_weights_after_loading(layer)
+    return method, layer, held
+
+
+def test_decode_batch_runs_coop_with_ep_range(coop):
+    expert_map = torch.tensor([-1, -1, 0, 1], dtype=torch.int32)  # EP rank 1 of 2
+    method, layer, held = coop_layer(expert_map)
+    x = torch.zeros(6, HIDDEN, dtype=torch.float16)
+    weights, ids = route(6, [[0, 2], [3, 1]] * 3)
+    out = run_apply(method, layer, x, weights, ids)
+    assert not coop.calls
+    (call,) = coop.coop_calls
+    assert (call[MIN_E], call[MAX_E], call[HI]) == (2, 4, HIDDEN)
+    assert call[SEL].dtype == torch.long
+    assert call[SEL].tolist() == ids.tolist()  # global ids; the kernel subtracts min
+    assert call[RW].dtype == torch.float16
+    tables = call[COOP_TABLES : COOP_TABLES + 9]
+    want = [t for p in ("gate", "up", "down") for t in expected_ptrs(held, p, [2, 3])]
+    assert [t.tolist() for t in tables] == want
+    assert out.shape == x.shape and out.dtype == x.dtype
+
+
+def test_decode_without_ep_filters_every_expert(coop):
+    method, layer, _ = coop_layer()
+    x = torch.zeros(1, HIDDEN, dtype=torch.float16)
+    run_apply(method, layer, x, *route(1, [[0, 3]]))
+    (call,) = coop.coop_calls
+    assert (call[MIN_E], call[MAX_E]) == (0, 4)  # -1 padding must not index tables
+
+
+def test_coop_scratch_is_reused(coop):
+    method, layer, _ = coop_layer()
+    x = torch.zeros(2, HIDDEN, dtype=torch.float16)
+    run_apply(method, layer, x, *route(2, [[0, 1], [2, 3]]))
+    run_apply(method, layer, x, *route(2, [[1, 0], [3, 2]]))
+    a, b = coop.coop_calls
+    assert [t.data_ptr() for t in a[SCRATCH : OUT + 1]] == [
+        t.data_ptr() for t in b[SCRATCH : OUT + 1]
+    ]
+
+
+def test_prefill_batch_keeps_exl3_moe(coop):
+    method, layer, _ = coop_layer()
+    x = torch.zeros(64, HIDDEN, dtype=torch.float16)
+    run_apply(method, layer, x, *route(64, [[0, 1]] * 64))
+    assert not coop.coop_calls
+    assert coop.calls
+
+
+def test_scattered_experts_keep_exl3_moe(coop):
+    expert_map = torch.tensor([0, -1, 1, -1], dtype=torch.int32)  # round-robin
+    method, layer = new_layer(4, expert_map)
+    load_experts(layer, [0, 2])
+    method.process_weights_after_loading(layer)
+    x = torch.zeros(2, HIDDEN, dtype=torch.float16)
+    run_apply(method, layer, x, *route(2, [[0, 2], [1, 3]]))
+    assert not coop.coop_calls
+    assert coop.calls

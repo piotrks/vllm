@@ -19,7 +19,10 @@ _TENSORS = ("trellis", "suh", "svh", "mul1")
 _PROJ = {"w1": "gate", "w3": "up", "w2": "down"}
 _ROW_CAP = 128  # rows per expert the kernel's temp buffers hold
 _ACT_SILU = 0
+_COOP_ROWS = 32  # token rows the fused decode kernel takes (exllamav3 MAX_BSZN)
+_COOP_SLOTS = 256  # (token, expert) slots the decode kernel's scratch holds
 _temps: dict[tuple, tuple[torch.Tensor, ...]] = {}
+_coop_scratch: dict[tuple, tuple[torch.Tensor, ...]] = {}
 
 
 def _get_temps(device, hidden: int, inter: int) -> tuple[torch.Tensor, ...]:
@@ -33,6 +36,26 @@ def _get_temps(device, hidden: int, inter: int) -> tuple[torch.Tensor, ...]:
             for dim in (hidden, hidden, inter, inter)
         )
     return _temps[key]
+
+
+def _get_coop_scratch(device, hidden: int, dims: tuple, topk: int):
+    """Scratch of `exl3_moe_coop`, shared by every layer of a device (they run in
+    sequence). Counters are zeroed once: the kernels reset them after each call."""
+    key = (device, hidden, dims, topk)
+    if key not in _coop_scratch:
+        hi, inter, ho = dims
+        rows = min(_COOP_ROWS, _COOP_SLOTS // topk)
+        slots = rows * topk
+        half, f32 = torch.float16, torch.float32
+        ctr_len = slots * (inter // 128) + rows * (ho // 128) + 2 + (slots + 1) + slots
+        _coop_scratch[key] = (
+            *(torch.empty(slots, d, dtype=half, device=device) for d in (hi, hi)),
+            *(torch.empty(slots, d, dtype=half, device=device) for d in (inter,) * 3),
+            torch.empty(slots, ho, dtype=f32, device=device),
+            torch.zeros(ctr_len, dtype=torch.int32, device=device),
+            torch.empty(rows, hidden, dtype=f32, device=device),
+        )
+    return _coop_scratch[key]
 
 
 class Exl3MoEMethod(FusedMoEMethodBase):
@@ -111,6 +134,25 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         projs = ("gate", "up", "down")
         layer.exl3_ptrs = [ptrs[p, n] for p in projs for n in _TENSORS[:3]]
         layer.exl3_ks = [float(ks[p].pop()) for p in projs]
+        first = layer.exl3_experts[0]
+        layer.exl3_dims = (
+            first["gate", "trellis"].shape[0] * 16,
+            first["up", "trellis"].shape[1] * 16,
+            first["down", "trellis"].shape[1] * 16,
+        )
+        layer.exl3_range = self._local_range(layer)
+
+    @staticmethod
+    def _local_range(layer: torch.nn.Module) -> tuple[int, int] | None:
+        """Global expert range [lo, hi) the kernel maps to local ids by `id - lo`;
+        None when this rank's experts are not that (e.g. round-robin placement)."""
+        if layer.expert_map is None:
+            return 0, len(layer.exl3_experts)
+        local = (layer.expert_map >= 0).nonzero().flatten()
+        lo = int(local[0])
+        if layer.expert_map[lo : lo + len(local)].tolist() != list(range(len(local))):
+            return None
+        return lo, lo + len(local)
 
     def apply(
         self,
@@ -129,6 +171,8 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         topk = topk_ids.shape[-1]
         rows = tokens * topk
         dev = x.device
+        if layer.exl3_range and tokens <= min(_COOP_ROWS, _COOP_SLOTS // topk):
+            return self._apply_coop(layer, x, topk_weights, topk_ids)
         ids = topk_ids.reshape(-1).long()
         if layer.expert_map is not None:
             ids = torch.where(ids < 0, ids, layer.expert_map[ids.clamp(min=0)])
@@ -168,3 +212,24 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 0.0, 0.0, -1, None, None, 1, _ROW_CAP, 16, None,
             )  # fmt: skip
         return out.to(x.dtype)
+
+    @staticmethod
+    def _apply_coop(layer, x, topk_weights, topk_ids) -> torch.Tensor:
+        """Decode batch: gate/up, activation and down in two fused launches."""
+        import exllamav3_ext as ext
+
+        tokens = x.shape[0]
+        kg, ku, kd = layer.exl3_ks
+        scratch = _get_coop_scratch(
+            x.device, layer.exl3_hidden, layer.exl3_dims, topk_ids.shape[-1]
+        )
+        ext.exl3_moe_coop(
+            x.contiguous().to(torch.float16),
+            topk_ids.long().contiguous(),
+            topk_weights.to(torch.float16).contiguous(),
+            *layer.exl3_range, layer.exl3_dims[0], *layer.exl3_ptrs,
+            None, None, None, kg, ku, kd, False, True,
+            _ACT_SILU, 0.0, 0.0, True, *scratch[:-1], scratch[-1][:tokens],
+            None, None,
+        )  # fmt: skip
+        return scratch[-1][:tokens].to(x.dtype, copy=True)
