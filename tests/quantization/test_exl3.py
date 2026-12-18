@@ -353,13 +353,12 @@ def test_apply_runs_each_part_and_concatenates(monkeypatch):
     calls = []
 
     def exl3_gemm(x, trellis, y, suh, xh, svh, shape, mcg, mul1, sms):
-        calls.append((mcg, mul1))
+        calls.append((mcg, mul1, sms))
         y.fill_(float(suh[0]))
         return 0
 
-    monkeypatch.setitem(
-        sys.modules, "exllamav3_ext", types.SimpleNamespace(exl3_gemm=exl3_gemm)
-    )
+    ext = types.SimpleNamespace(exl3_gemm=exl3_gemm, g_get_num_sms=lambda dev: 82)
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", ext)
     method = Exl3LinearMethod(make_config())
     layer = _new_layer(method, 32, [128, 128])
     for sid, tag in [(1, 2), (0, 1)]:
@@ -368,7 +367,8 @@ def test_apply_runs_each_part_and_concatenates(monkeypatch):
     out = method.apply(layer, torch.ones(3, 32, dtype=torch.bfloat16))
     assert out.dtype == torch.bfloat16 and out.shape == (3, 256)
     assert out[:, :128].eq(1).all() and out[:, 128:].eq(2).all()
-    assert calls == [(False, True), (False, True)]
+    # 8 SMs stay free so a concurrent NCCL kernel cannot stall the GEMM grid
+    assert calls == [(False, True, 74), (False, True, 74)]
 
 
 def test_lm_head_trellis_is_reconstructed_to_bf16_weight(monkeypatch):

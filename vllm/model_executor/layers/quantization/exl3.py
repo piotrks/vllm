@@ -130,7 +130,7 @@ def _exl3_gemm(
     import exllamav3_ext as ext
 
     # The tile GEMM needs its whole grid co-resident; leave SMs for NCCL kernels.
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    sms = ext.g_get_num_sms(x.device.index)
     y = torch.empty(x.shape[0], svh.numel(), dtype=torch.float16, device=x.device)
     ext.exl3_gemm(
         x, trellis, y, suh, torch.empty_like(x), svh, -1, False, True, sms - _NCCL_SMS
