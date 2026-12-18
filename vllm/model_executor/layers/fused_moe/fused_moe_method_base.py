@@ -27,6 +27,8 @@ logger = init_logger(__name__)
 
 class FusedMoEMethodBase(QuantizeMethodBase):
     accepts_quantized_input: bool = False
+    # False if the routed kernel must not overlap other kernels (aux stream).
+    allows_shared_experts_stream: bool = True
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__()

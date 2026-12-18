@@ -35,6 +35,10 @@ def _get_temps(device, hidden: int, inter: int) -> tuple[torch.Tensor, ...]:
 
 
 class Exl3MoEMethod(FusedMoEMethodBase):
+    # The MoE grid spins on group barriers; overlapping it with the EXL3
+    # shared-expert GEMM on the aux stream hangs decode.
+    allows_shared_experts_stream = False
+
     def __init__(self, quant_config: Exl3Config, moe: FusedMoEConfig) -> None:
         super().__init__(moe)
         if moe.tp_size != 1:

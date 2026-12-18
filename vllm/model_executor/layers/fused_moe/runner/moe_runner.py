@@ -302,6 +302,9 @@ class MoERunner(MoERunnerInterface):
                 moe_config=moe_config,
                 enable_dbo=enable_dbo,
                 mk_can_overlap_shared_experts=can_overlap,
+                allows_aux_stream=lambda: (
+                    self._quant_method.allows_shared_experts_stream
+                ),
             )
 
         # Needed for string -> MoERunner layer lookup in custom ops.
