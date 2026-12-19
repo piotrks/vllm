@@ -168,7 +168,11 @@ def build_offloading_config(
         # Every KVCacheTensor describes placement within the same backing allocation,
         # so its size is the total, not a per-tensor share.
         total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size
-        worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
+        # Every stage must size chunks alike: the scheduler hands out one set of ids.
+        worker_kv_bytes_per_block = max(
+            (stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
+            default=total_gpu_kv_bytes // kv_cache_config.num_blocks,
+        )
     elif kv_cache_config.num_blocks > 0:
         worker_kv_bytes_per_block = sum(
             group.page_size_bytes for _, group in selected_groups

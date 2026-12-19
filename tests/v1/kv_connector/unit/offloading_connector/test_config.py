@@ -38,6 +38,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -609,6 +610,20 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
 
     assert worker.worker_kv_bytes_per_block == scheduler.worker_kv_bytes_per_block
     assert worker.worker_kv_bytes_per_block == indexer.page_size_bytes
+
+
+def test_worker_kv_bytes_fit_the_largest_pipeline_stage():
+    kv_cache_config = _make_sizing_kv_cache_config(packed=False)
+    kv_cache_config.pipeline_stages = (
+        KVCacheStage(bytes_per_block=16),
+        KVCacheStage(bytes_per_block=24),
+    )
+
+    offloading_config = build_offloading_config(
+        _make_vllm_config(pipeline_parallel_size=2), kv_cache_config
+    )
+
+    assert offloading_config.worker_kv_bytes_per_block == 24
 
 
 def test_zero_blocks_skips_tensor_layout_validation():
