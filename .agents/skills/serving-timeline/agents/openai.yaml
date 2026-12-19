@@ -1,0 +1,4 @@
+interface:
+  display_name: "Serving Timeline"
+  short_description: "Find what limits vLLM serving speed with a per-rank timeline."
+  default_prompt: "Use the serving timeline workflow to find what limits the speed of this vLLM deployment."
