@@ -2,7 +2,7 @@
 
 Goal: run NemoChonk Nano 95B as one vLLM service on 2x RTX 3090 + 2x RTX 4090, faster per agent turn than today's servers with 1, 2 and 4 coding agents.
 
-Status 2026-12-19: research done, no test code written, nothing run on a GPU. Slice 1 is next.
+Status 2026-12-19: research done, slices 1a and 1b written and checked on CPU, nothing run on a GPU. Slice 1c (GPU window) is next.
 
 Labels: **read** = read in code, **calc** = calculated from shapes, **measured**, **guess**. Paths are relative to this worktree; `M` = `vllm/models/mistral/mistral5/nvidia`.
 
@@ -24,18 +24,18 @@ Question: do the experts and the dense MXFP8 path give right numbers, fast enoug
 +1 Real expert weights on a 3090 -> the same output as a plain decode of the release
    Verify (concept): each row differs from the reference by less than 1%, for both kernels
    Check: layer.py --check prints "experts marlin|humming: OK max_rel_err=<x>" for 1, 2, 4 and 512 rows
-+2 Real dense MXFP8 weights on a 3090 -> exactly the released values are used
-   Verify (concept): reading the weights back through the kernel returns the decoded weights, bit for bit
++2 Real dense MXFP8 weights on a 3090 -> exactly the loader's MXFP8 values are used
+   Verify (concept): reading the weights back through the kernel returns the values the loader makes (FP8 x scale), bit for bit
    Check: layer.py --check prints "dense w1|w2: OK identical"
 +3 4 agents at work -> the timings say whether a turn can take 5.7 s or less
    Verify (concept): one line names the fastest kernel, its time per layer and pass or fail
    Check: passline.py <results.jsonl> prints budget, measured time, PASS|FAIL per agent count
 +4 Two cards share a layer -> we know if that beats whole layers per card
-   Verify (concept): time saved minus time spent on sums, for 1, 2 and 4 rows
+   Verify (concept): time saved minus time spent on sums, for 3 and 6 rows (1, 2 and 4 with --full)
    Check: passline.py prints net ms per pass and the layout to build first
 -1 One block scale is wrong -> the check must NOT pass
    Verify (concept): a factor 2 on one expert is reported as an error
-   Check: layer.py --check --corrupt-scale exits non-zero (adds 1 to every scale byte of 1 expert)
+   Check: layer.py --check --corrupt-scale exits 2 (adds 1 to every scale byte of 1 expert); 1 means the error was missed or an arm crashed
 -2 One kernel crashes on sm_86 -> the other results must NOT be lost
    Verify (concept): the remaining arms still report
    Check: layer.py --fail-arm marlin still writes the humming rows and exits non-zero
@@ -80,13 +80,13 @@ Split for TP2: w1 and BF16/MXFP8 column layers halve N; w2 and `o_proj` halve K.
 
 ### Arms
 
-Rows: 1, 2, 3, 4, 6, 512 (3 and 6 = 1 and 2 agents with 2 drafts each). Run on one 3090 and one 4090.
+Rows: 3 and 6 (1 and 2 agents with 2 drafts each) and 512 by default; 1, 2, 4 with `--full`. Run on one 3090 and one 4090.
 
 - **Experts:** Marlin and Humming, each with
   - `whole`: hidden 4096, 512 experts (PP4)
   - `half`: hidden 2048, 512 experts (TP2 by width)
-  - `ep`: hidden 4096, 256 local experts through `expert_map` (TP2 by expert). Cost = the slower rank. **Calc:** with uniform routes that rank gets 6.2 of 10 routes at 1 row. Real routing is skewed, so treat this arm as a hint.
-- **Dense MXFP8:** Marlin FP8 weights with BF16 activations, against weights decoded to BF16. Decoding costs +1.18 GB over the whole model (**calc**). Whole and half.
+  - `ep`: hidden 4096, 256 local experts through `expert_map` (TP2 by expert). Cost = the slower rank. **Calc:** with uniform routes that rank gets 6.2 of 10 routes at 1 row. Real routing is skewed, so treat this arm as a hint. `--full` only.
+- **Dense MXFP8:** Marlin FP8 weights with BF16 activations, against BF16 weights (`--full` only). BF16 costs +1.18 GB over the whole model (**calc**). Whole and half. The 8 mixers are not timed; `passline.py` adds 5% for them.
 - **BF16:** `wqkv_gate`, `o_proj`, head. Whole and half.
 
 Timing: replay a CUDA graph between CUDA events after warm-up, like `time_graph` (`benchmarks/kernels/benchmark_mxfp8_tp4.py:56`). Put several route sets in one graph, so the weights are not already in the card's cache. Print peak memory per arm.
@@ -95,14 +95,14 @@ Timing: replay a CUDA graph between CUDA events after warm-up, like `time_graph`
 
 - Real sample: `~/.cache/vllm-nemochonk/real/sample.bin` + `sample.json` (layer 12, experts 0-3 and the shared expert; `at`, `len`, `shape`, `dtype` per tensor). `fetch_sample.py` next to it shows how it was fetched.
 - Tile the 4 experts to 512 and roll the w1 rows by a different amount per expert. A wrong route then changes the output.
-- Reference: decode the weights exactly, round to BF16 after w1 and after the activation, sum in float32. The 1% tolerance is a **guess**; BF16 rounding alone should give 0.1-0.2%.
-- Dense check: feed an identity matrix in chunks; the output must equal the decoded weights.
+- Reference: decode the weights exactly, round to BF16 after w1, after the tanh clamp, after the square and per route, sum in float32. The low nibble is the first column. **Measured** on CPU: this rounding alone moves a row by up to 0.54% against plain float32 (512 rows, `half`), so the 1% tolerance (**guess**) leaves about a factor 2.
+- Dense check: feed an identity matrix in chunks; the output must equal the decoded FP8 weights.
 
 ### Block scales
 
-- Release: one scale per 1x32 block along the input. Experts: `weight` U8 `[N, K/2]`, `weight_scale` U8 `[N, K/32]`, value `2^(byte - 127)`. Dense: BF16 `weight` + F32 `qscale_weight` `[N, K/32]`; the loader turns them into FP8 + a scale byte.
+- Release: one scale per 1x32 block along the input. Experts: `weight` U8 `[N, K/2]`, `weight_scale` U8 `[N, K/32]`, value `2^(byte - 127)`. Dense: BF16 `weight` + F32 `qscale_weight` `[N, K/32]`; the loader turns them into FP8 + a scale byte. The released dense `weight` is not rounded to FP8 yet: **measured** on layer 12, the loader's rounding changes it by 2.7% (relative norm). BF16 dense would keep the released values.
 - Marlin shifts the scale byte into the BF16 exponent (`csrc/quantization/marlin/dequant.h:507`, **read**): exact for bytes 1-254, byte 0 becomes 0.
-- **Measured** on the sample: expert scale bytes 70-122, no byte 0; dense scales are all powers of two. Other layers are unchecked, so the loader must fail on byte 0 or 255 (slice 2).
+- **Measured** on the sample: dense scales are all powers of two; other dense layers are unchecked. **Measured** on the full release (coordinator): all 29,696 expert scale tensors have bytes 61-126, none is 0 or 255. The loader still must fail on 0 or 255 (slice 2).
 - Humming takes bytes and weights as they are (`Mxfp4WeightSchema`, group size 32, **read**).
 
 ### Calling the kernels
@@ -118,6 +118,7 @@ Humming experts:
 - Differences: prepare with `HummingExpertsBase.prepare_mxfp4_weights(layer, ..., activation_key=None)` (`vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py:183`); set `layer.layer_name`; the config must carry `activation_clamped_relu2_limit=16.0`.
 - Class: `HummingIndexedExperts` (line 834). For `ep` also time `HummingGroupedExperts` (line 1058), which vLLM picks with expert parallelism.
 - Buffers: `workspace_shapes(...)` counts BF16 elements, then `apply(...)` (line 949).
+- `apply` reads the forward context. Outside a model, wrap it in `override_forward_context(SimpleNamespace(dp_metadata=None))` (`vllm/forward_context.py`).
 - Needs a CUDA device even to build. The first call compiles; keep that out of the timing.
 
 Dense MXFP8: `prepare_mxfp8_layer_for_marlin` and `apply_mxfp8_marlin_linear`, `quantization/utils/marlin_utils_fp8.py:402` and `:358`. The layer needs `weight`, `weight_scale`, `input_size_per_partition`, `output_size_per_partition`; set the default dtype to BF16 first. vLLM already allows this path from sm_75 up (`vllm/model_executor/kernels/linear/mxfp8/marlin.py`).
@@ -132,6 +133,7 @@ Environment traps:
   ```
 - The `site` folder holds Humming 0.1.21.post1, the version this base wants; the venv has 0.1.20.
 - With this set-up the Marlin, Humming and pinned all-reduce modules import on CPU (**measured**). Whether the older compiled kernels match this base on a GPU shows in the numeric check.
+- `vllm/models/mistral/mistral5/nvidia/model.py` does not import with this set-up (no flash attention extension), so `layer.py` repeats the loader's MXFP8 maths.
 
 ### Two-card sums
 
@@ -145,7 +147,7 @@ Count per pass over the whole model (**read**): 32 GDP `o_proj` + 8 MQA `o_proj`
 | Dense or mixer, KB | 6 | 12 | 24 | 18 | 36 | 3072 |
 | Merged, KB | 7.5 | 15 | 30 | 22.5 | 45 | 3840 |
 
-- Time every size above with plain NCCL (`PyNcclCommunicator`) and, up to 64 KiB, with `PinnedHostAllReduce` (`vllm/distributed/device_communicators/pinned_host_all_reduce.py`, commit `05c17845ae`, same code as `rig/main`).
+- By default time the sizes for 3 and 6 rows plus 6 KB; every size above with `--full`. Use plain NCCL (`PyNcclCommunicator`) and, up to 64 KiB, `PinnedHostAllReduce` (`vllm/distributed/device_communicators/pinned_host_all_reduce.py`, commit `05c17845ae`, same code as `rig/main`).
 - Pattern: `benchmark_allreduce_single`, `benchmarks/kernels/benchmark_device_communicators.py:405`.
 - Pairs: 0+3 (3090s), 1+2 (4090s), 0+1 (mixed), with `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
 - `vllm/_pinned_host_ar_C.abi3.so` is git-ignored, copied from image `vllm-rig:v0.35.0-exl3-tiles`. It loads on CPU; it has not run from this worktree.
@@ -197,25 +199,29 @@ TP2 halves dense and expert time and pays for the sums (**calc**, whole model, 8
 benchmarks/nemochonk/run.sh ~/.cache/vllm-nemochonk/results.jsonl
 ```
 
-- `run.sh` starts with the checks and a 1-row smoke run, then times everything, then prints the verdict.
-- ~10 min (**guess**), hard limit 20 min. Humming compiles on first use and is the main unknown.
-- Under 10 GiB per card (**guess**): 1 expert layer, a copy while it is repacked, the head.
-- Needs all 4 cards empty. The coordinator opens the window, stops and restores the live server on `:8083`. `run.sh` must stop if a card has more than 1 GiB in use.
-- GPU 3 (USB4 dock) fell off the bus on 2026-12-19 (Xid 79). Use GPU 0 as the 3090 for `layer.py`, and run pair 0+3 last.
+- Order: numeric checks; 3090 experts at 3 and 6 rows, both kernels, `half` and `whole`; sums on pairs 1+2, 0+1, 0+3; 512-row experts; dense; 4090; verdict. `whole` stays in the default run because the PP4 comparison needs it.
+- `--full` adds `ep`, rows 1, 2 and 4, dense as BF16 and every sum size. Limit 20 min.
+- Default target ~3 min, hard limit 8 min (**guess**: 3-5 min). Humming compiles on first use and is the main unknown.
+- Only the checks share cards or run at the same time. Timings run one by one.
+- Rows reach the file one by one, so a cut run still gives a verdict. A missing input, or one whose numeric check did not pass, prints "not measured" and never PASS. An older results file is renamed, not mixed in.
+- Each step has its own timeout. A new `NVRM: Xid` in the kernel log, or a missing card, stops the run. Match `NVRM: Xid`: the network driver also logs "XID".
+- Up to ~12 GiB on GPUs 0 and 1 during the checks, ~5 GiB in the timings (**calc**).
+- Needs all 4 cards empty; `run.sh` refuses if one has more than 1 GiB in use. The coordinator opens the window, stops and restores the live server on `:8083`.
+- GPU 3 (USB4 dock) fell off the bus on 2026-12-19 (Xid 79). So GPU 0 is the 3090 for `layer.py`, and pair 0+3 is the last of the sums.
 
 ## Slices
 
 | # | Outcome | Verify |
 |---|---|---|
-| 1a | Reference, scale check and `passline.py` on CPU | cases -1 (against the reference) and +3 on made-up rows |
-| 1b | `layer.py`, `allreduce.py`, `run.sh` | imports and `--help` on CPU; the rest in the GPU window |
+| 1a | Reference, scale check and `passline.py` on CPU (done) | cases -1 (against the reference) and +3 on made-up rows |
+| 1b | `layer.py`, `allreduce.py`, `run.sh` (done on CPU) | imports and `--help` on CPU; the rest in the GPU window |
 | 1c | GPU window | `passline.py` prints kernel, layout, PASS or FAIL |
 | 2 | Skeleton: full model on the chosen layout, no drafts, answers one request right | a short answer at temperature 0 is correct; a load with scale byte 0 fails |
 | 3 | 4 chats: pinned sums, even batches, merged sums if they pay | seconds per turn at 1, 2, 4 agents, no drafts |
 | 4 | Drafts on 2 stages | same replies as without drafts, then seconds per turn |
 | 5 | qfn topics from `rig/main` on this base | both qfn quants match their current speed and answers |
 
-The 58.9 GiB download waits for a pass in 1c; the coordinator arranges it.
+The full release is on disk, read-only: `/media/piotrks/d1tb/models/NemoChonk-Nano-95B-A7B-Preview` (59 GiB).
 
 ### Slice 2: what stops the model on these cards
 
@@ -262,4 +268,4 @@ Alternative port to compare before starting: lesj0610/vllm #182.
 
 1. Is "rest" really ~2 ms per stage? Only slice 2 can tell, and it decides the 1-agent result.
 2. How skewed is real routing? It decides between `half` and `ep`.
-3. Do the other 27 expert layers also avoid scale byte 0? Checked at load in slice 2.
+3. Answered: no expert scale byte in the release is 0 or 255 (see Block scales).
