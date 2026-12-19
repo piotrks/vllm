@@ -11,6 +11,8 @@ import math
 
 import torch
 
+from vllm.models.mistral.mistral5.nvidia.fp8_e4m3fn_emul import f32_to_e4m3fn_u8
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 FP8_ROW_BYTES = 528
@@ -32,6 +34,7 @@ def _write_fp8_rows_kernel(
     HEAD_SIZE: tl.constexpr,
     GROUP: tl.constexpr,
     ROW_BYTES: tl.constexpr,
+    EMULATE_FP8: tl.constexpr,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
@@ -58,10 +61,14 @@ def _write_fp8_rows_kernel(
                 tl.float32, bitcast=True
             )
             quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-            quant = tl.clamp(x * quant_scale, -448.0, 448.0).to(tl.float8e4nv)
+            clamped = tl.clamp(x * quant_scale, -448.0, 448.0)
+            if EMULATE_FP8:
+                quant_u8 = f32_to_e4m3fn_u8(clamped)
+            else:
+                quant_u8 = clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
             tl.store(
                 row + part * HEAD_SIZE + group * GROUP + cols,
-                quant.to(tl.uint8, bitcast=True),
+                quant_u8,
             )
             tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
 
@@ -96,6 +103,7 @@ def write_fp8_rows(
     num_tokens = slot_mapping.shape[0]
     if num_tokens == 0:
         return
+    emulate_fp8 = not current_platform.has_device_capability((8, 9))
     _write_fp8_rows_kernel[(num_tokens,)](
         key,
         value,
@@ -109,5 +117,6 @@ def write_fp8_rows(
         HEAD_SIZE=_HEAD_SIZE,
         GROUP=_GROUP,
         ROW_BYTES=FP8_ROW_BYTES,
+        EMULATE_FP8=emulate_fp8,
         num_warps=1,
     )

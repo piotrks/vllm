@@ -28,6 +28,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
+from vllm.models.mistral.mistral5.nvidia.fp8_e4m3fn_emul import f32_to_e4m3fn_u8
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
@@ -129,6 +130,7 @@ def _fused_indexer_q_quant_scale_kernel(
     CLEAR_TOPK: tl.constexpr,
     TOPK_TOKENS: tl.constexpr,
     TOPK_CLEAR_BLOCK_SIZE: tl.constexpr,
+    EMULATE_FP8: tl.constexpr,
 ) -> None:
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -144,8 +146,11 @@ def _fused_indexer_q_quant_scale_kernel(
         q_scale, quant_scale = _ue8m0_scale_from_amax(
             tl.max(tl.abs(vals)), amax_floor, FP8_MAX
         )
-        quant = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX).to(
-            q_fp8_ptr.dtype.element_ty
+        clamped = tl.clamp(vals * quant_scale, FP8_MIN, FP8_MAX)
+        quant = (
+            f32_to_e4m3fn_u8(clamped)
+            if EMULATE_FP8
+            else clamped.to(q_fp8_ptr.dtype.element_ty)
         )
         tl.store(out_base + offsets, quant, mask=mask)
         weight = tl.load(weights_ptr + token * weights_s0 + head).to(tl.float32)
@@ -210,13 +215,18 @@ def _mistral5_indexer_q_quant_scale(
         topk_ptr = q
 
     fp8_min, fp8_max = get_fp8_min_max()
+    emulate_fp8 = (
+        not current_platform.is_fp8_fnuz()
+        and not current_platform.has_device_capability((8, 9))
+    )
+    q_fp8_arg = q_fp8.view(torch.uint8) if emulate_fp8 else q_fp8
     _fused_indexer_q_quant_scale_kernel[(num_tokens, n_heads_padded)](
         q,
         q.stride(0),
         q.stride(1),
         weights,
         weights.stride(0),
-        q_fp8,
+        q_fp8_arg,
         q_fp8.stride(0),
         q_fp8.stride(1),
         weights_out,
@@ -233,6 +243,7 @@ def _mistral5_indexer_q_quant_scale(
         CLEAR_TOPK=clear_topk,
         TOPK_TOKENS=topk_tokens,
         TOPK_CLEAR_BLOCK_SIZE=256,
+        EMULATE_FP8=emulate_fp8,
         num_warps=1,
     )
     return q_fp8, weights_out
@@ -272,13 +283,18 @@ def _fp8_quant_and_cache_write(
     MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    EMULATE_FP8: tl.constexpr,
 ) -> None:
     vals = vals.to(tl.float32)
     scale, quant_scale = _ue8m0_scale_from_amax(
         tl.max(tl.abs(vals)), amax_floor, FP8_MAX
     )
-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-    k_fp8 = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX).to(fp8_dtype)
+    clamped = tl.clamp(vals * quant_scale, -FP8_MAX, FP8_MAX)
+    if EMULATE_FP8:
+        k_fp8 = f32_to_e4m3fn_u8(clamped)
+    else:
+        fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+        k_fp8 = clamped.to(fp8_dtype)
 
     slot_idx = slot_idx.to(tl.int64)
     block_idx = slot_idx // cache_block_size
@@ -315,6 +331,7 @@ def _fused_indexer_k_norm_cache_kernel(
     INDEXER_CACHE_MX_SCALE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
+    EMULATE_FP8: tl.constexpr,
 ) -> None:
     tok_idx = tl.program_id(0).to(tl.int64)
     slot_idx = tl.load(
@@ -358,6 +375,7 @@ def _fused_indexer_k_norm_cache_kernel(
         INDEXER_CACHE_MX_SCALE,
         FP8_MAX,
         USE_FNUZ,
+        EMULATE_FP8,
     )
 
 
@@ -390,10 +408,10 @@ def _mistral5_indexer_k_norm_cache_write(
     assert indexer_k_cache.shape[2] == head_dim + 4
 
     use_mx_scale = mqa_logits_use_mx_scales()
-    cache_fp8_ptr = (
-        indexer_k_cache.view(current_platform.fp8_dtype())
-        if indexer_k_cache.dtype == torch.uint8
-        else indexer_k_cache
+    use_fnuz = current_platform.is_fp8_fnuz()
+    emulate_fp8 = not use_fnuz and not current_platform.has_device_capability((8, 9))
+    cache_fp8_ptr = indexer_k_cache.view(
+        torch.uint8 if emulate_fp8 else current_platform.fp8_dtype()
     )
     cache_scale_view = indexer_k_cache.view(torch.uint8).view(
         torch.int32 if use_mx_scale else torch.float32
@@ -415,7 +433,8 @@ def _mistral5_indexer_k_norm_cache_write(
         INDEX_K_BLOCK_SIZE=triton.next_power_of_2(head_dim),
         INDEXER_CACHE_MX_SCALE=use_mx_scale,
         FP8_MAX=float(get_fp8_min_max()[1]),
-        USE_FNUZ=current_platform.is_fp8_fnuz(),
+        USE_FNUZ=use_fnuz,
+        EMULATE_FP8=emulate_fp8,
         num_warps=1,
     )
 
