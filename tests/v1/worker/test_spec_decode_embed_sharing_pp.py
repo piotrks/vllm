@@ -9,6 +9,8 @@ import torch.nn as nn
 
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
+from vllm.config.quantization import QuantSpec
+from vllm.model_executor.layers import logits_processor
 from vllm.model_executor.model_loader.reload import lifecycle
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
@@ -74,6 +76,30 @@ def test_drafter_with_distinct_weights_keeps_them():
     eagle_utils.maybe_share_target_embed(draft, draft_inner, _inner(_embed(fill=2.0)))
 
     assert draft_inner.embed_tokens is draft_embed
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_quantized_head_runs_in_the_model_dtype_on_the_draft_only(
+    monkeypatch, quantized
+):
+    """The target verifies in fp32; a quantized copy only runs in the model dtype."""
+    copy = nn.Identity()
+    monkeypatch.setattr(eagle_utils, "quantized_lm_head_copy", lambda *_: copy)
+    fp32 = SimpleNamespace(model_config=SimpleNamespace(head_dtype=torch.float32))
+    monkeypatch.setattr(logits_processor, "get_current_vllm_config", lambda: fp32)
+    target, draft = nn.Module(), nn.Module()
+    for model in (target, draft):
+        model.lm_head = nn.Linear(HIDDEN, VOCAB)
+        model.logits_processor = logits_processor.LogitsProcessor(VOCAB)
+    target_head = target.lm_head
+    spec = QuantSpec(weight="nvfp4") if quantized else None
+
+    eagle_utils.share_target_lm_head(draft, target.lm_head, spec)
+
+    assert draft.lm_head is (copy if quantized else target_head)
+    assert draft.logits_processor.head_dtype == (None if quantized else torch.float32)
+    assert target.lm_head is target_head
+    assert target.logits_processor.head_dtype == torch.float32
 
 
 class _Drafter(nn.Module):

@@ -6,6 +6,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.config.quantization import QuantSpec
 from vllm.lora.layers.base import BaseLayerWithLoRA
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
 )
@@ -69,6 +70,10 @@ def share_target_lm_head(
     head = target_lm_head
     if quantization is not None:
         head = quantized_lm_head_copy(target_lm_head, quantization)
+        # A quantized head only runs in the model dtype, even for an fp32 target.
+        for module in draft_model.modules():
+            if isinstance(module, LogitsProcessor):
+                module.head_dtype = None
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head

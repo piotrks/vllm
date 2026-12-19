@@ -55,10 +55,6 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
         wrap_eagle_hf_config(spec, cls.base_method)
 
     @classmethod
-    def apply_options(cls, spec: SpeculativeConfig) -> None:
-        check_draft_lm_head_quantization(spec)
-
-    @classmethod
     def supports_draft_eplb(cls, draft_model_config: ModelConfig) -> bool:
         return draft_model_config.is_moe
 
