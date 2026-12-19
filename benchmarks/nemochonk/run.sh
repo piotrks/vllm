@@ -18,31 +18,13 @@ case "${2:-}" in
   *) echo "$usage" >&2; exit 64 ;;
 esac
 here=$(dirname "$(realpath "$0")")
-python=/home/piotrks/workspace/vllm/.venv/bin/python
-
-query=(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits)
-memory=$(timeout 10 "${query[@]}") || {
-  echo "nvidia-smi failed: $memory" >&2
-  exit 75
-}
-if [[ $(wc -l <<<"$memory") -ne 4 ]]; then
-  echo "expected 4 cards, found: $memory" >&2
-  exit 75
-fi
-while IFS=', ' read -r index used; do
-  if ((used > 1024)); then
-    echo "refusing to start: GPU $index has $used MiB in use" >&2
-    exit 75
-  fi
-done <<<"$memory"
+source "$here/guard.sh"
+require_empty_cards
 
 mkdir -p "$(dirname "$out")"
 [[ -e "$out" ]] && mv "$out" "$out.$(date +%Y%m%dT%H%M%S)"
 touch "$out"
-xid=$(mktemp)
-journalctl -kf -n0 -o cat \
-  > >(grep --line-buffered -E 'NVRM: Xid|fallen off the bus' >"$xid") &
-watcher=$!
+watch_kernel_log
 declare -A running=()
 failed=0
 
@@ -61,15 +43,7 @@ verdict() {
 }
 
 stop_if_broken() {
-  if [[ -s "$xid" ]]; then
-    echo "== STOP: the kernel log reports a GPU error"
-    cat "$xid"
-  elif [[ "${1:-}" == cards && $(timeout 10 nvidia-smi -L | grep -c '^GPU') -ne 4 ]]
-  then
-    echo "== STOP: a card disappeared"
-  else
-    return
-  fi
+  gpu_error "$@" || return
   kill "${!running[@]}" 2>/dev/null
   failed=1
   verdict
