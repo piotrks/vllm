@@ -457,7 +457,10 @@ class BuildPrefillChunkMetadataKernel(
         input_variant: TritonPointerInputVariant
 
     @staticmethod
-    @triton.jit
+    @triton.jit(
+        do_not_specialize=["query_slice_start", "query_slice_stop"],
+        do_not_specialize_on_alignment=["uncompressed_seq_lens_ptr"],
+    )
     def kernel(
         # Inputs
         query_start_loc_ptr,

@@ -775,6 +775,12 @@ def _warmup_kernels(
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)
 
+    # Only a prompt chunk before the last one takes this path, and the prompts
+    # below have a single chunk. Row -1 is skipped, so no state changes.
+    if not model_runner.is_last_pp_rank:
+        no_row = torch.full((1,), -1, dtype=torch.int64, device=model_runner.device)
+        model_runner.model_state.postprocess_state(no_row, 0)
+
     # Step 1: Prefill all requests with 1 + decode_query_len prompt tokens each.
     new_reqs = [
         NewRequestData.from_request(
