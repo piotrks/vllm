@@ -15,6 +15,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
+from vllm.v1.attention.ops.native_e4m3 import has_native_e4m3
 
 logger = init_logger(__name__)
 
@@ -115,7 +116,7 @@ def qsa_store_nvfp4_cache(
         cache.shape[0],
         PAGE_SIZE=cache.shape[1],
         HEAD_DIM=rows.shape[2],
-        NATIVE_E4M3=current_platform.supports_fp8(),
+        NATIVE_E4M3=has_native_e4m3(),
         num_warps=4,
     )
 

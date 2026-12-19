@@ -19,6 +19,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_prepare import qsa_prepare
 from vllm.models.qwen4_exp.nvidia.qsa_indexer import apply_qsa_rope
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.v1.attention.ops.native_e4m3 import has_native_e4m3
 
 requires_qsa_kernels = pytest.mark.skipif(
     not current_platform.is_cuda() or not HAS_TRITON,
@@ -525,3 +526,20 @@ def test_qsa_prepare_ignores_a_ring_on_the_null_block():
     assert zeros[0].any()
     for actual, expected in zip(garbage, zeros):
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "expected"),
+    [
+        pytest.param({0: (8, 9), 1: (8, 6)}, False, id="sm86-rank-after-sm89-gpu0"),
+        pytest.param({0: (8, 6), 1: (8, 9)}, True, id="sm89-rank-after-sm86-gpu0"),
+    ],
+)
+def test_native_e4m3_follows_current_device(monkeypatch, capabilities, expected):
+    """On a mixed-GPU node each rank decides from its own GPU, not GPU 0."""
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: capabilities[1 if device is None else device],
+    )
+    assert has_native_e4m3() is expected

@@ -17,6 +17,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.attention.ops.native_e4m3 import has_native_e4m3
 
 
 @lru_cache(maxsize=1)
@@ -1022,11 +1023,7 @@ def warmup_qsa_sparse_paged_attention(
     # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
     # over: an e4m3 view on sm_89+, the raw bytes below.
     is_fp8 = kv_cache.dtype == torch.uint8
-    fp8_dtype = (
-        torch.float8_e4m3fn
-        if current_platform.has_device_capability(89)
-        else torch.uint8
-    )
+    fp8_dtype = torch.float8_e4m3fn if has_native_e4m3() else torch.uint8
     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
     # physical_indices=True (HiSparse) bypasses block_table and stays on split-K.
     if not physical_indices and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype):

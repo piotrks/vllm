@@ -56,6 +56,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.attention.ops.native_e4m3 import has_native_e4m3
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -699,7 +700,7 @@ class Qwen4ExpQSAImpl(
             # The cache is allocated as uint8; on sm_89+ reinterpret the e4m3
             # bytes (same itemsize, so shape and strides are preserved). Below
             # sm_89 the kernel byte-decodes the raw uint8 storage instead.
-            if current_platform.has_device_capability(89):
+            if has_native_e4m3():
                 key_cache = key_cache.view(torch.float8_e4m3fn)
                 value_cache = value_cache.view(torch.float8_e4m3fn)
             # Host-side per-tensor dequant scales (Python floats), as used by
@@ -932,10 +933,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
-            and (
-                self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
-                or current_platform.supports_fp8()
-            )
+            and (self.kv_cache_dtype not in ("fp8", "fp8_e4m3") or has_native_e4m3())
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps
         # attention in BF16) the fused layer is unquantized. Otherwise the
