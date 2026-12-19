@@ -1,0 +1,845 @@
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 89ed8726..d902f089 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -97,6 +97,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
+     m.attr("HAS_INT8_PREFILL") = true;          // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, igemm_had_dequant, had_r_128_dequant_int32
+     m.attr("HAS_DFLASH2") = true;               // dflash2_dynconv, dflash2_selector_walk, dflash2_topk
++    m.attr("HAS_BF16_IO") = cuda_only;          // exl3_gemm bf16 A/C (needs suh, A_had, svh); exl3_moe_coop bf16 x/out, int32 sel, fp32 rw
+ 
+     m.def("stloader_read", &stloader_read, "stloader_read");
+     m.def("stloader_open_file", &stloader_open_file, "stloader_open_file");
+@@ -233,6 +234,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("had_r_128", &had_r_128, "had_r_128");
+     m.def("had_r_128_batch", &had_r_128_batch, "had_r_128_batch");
+     m.def("exl3_gemm", &exl3_gemm, "exl3_gemm");
++    m.def("exl3_gemm_multi", &exl3_gemm_multi, "exl3_gemm_multi");
+     m.def("exl3_gemv", &exl3_gemv, "exl3_gemv");
+     m.def("exl3_gemm_num_kernel_shapes", &exl3_gemm_num_kernel_shapes, "exl3_gemm_num_kernel_shapes");
+     m.def("exl3_gemm_shape_compat", &exl3_gemm_shape_compat, "exl3_gemm_shape_compat",
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+index 3d05d9e9..5aca6526 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+@@ -21,6 +21,7 @@ namespace cg = cooperative_groups;
+     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
+ #endif
+ #include <vector>
++#include <numeric>
+ 
+ int exl3_gemm_tilesize_k_g[] = {EXL3_GEMM_TILESIZE_K};
+ int exl3_gemm_tilesize_n_g[] = {EXL3_GEMM_TILESIZE_N};
+@@ -153,7 +154,8 @@ int exl3_gemm_gr
+     bool mcg,
+     bool mul1,
+     int force_num_sms,
+-    Graph* graph
++    Graph* graph,
++    const std::vector<int64_t>& src_n
+ )
+ {
+     const at::cuda::OptionalCUDAGuard device_guard(A.device());
+@@ -163,10 +165,19 @@ int exl3_gemm_gr
+     TORCH_CHECK_SHAPES(A, -1, B, 0, 16);
+     TORCH_CHECK_SHAPES(C, -1, B, 1, 16);
+     // TORCH_CHECK_SHAPES(A, 0, C, 0, 1);
+-    TORCH_CHECK_DTYPE(A, kHalf);
+     TORCH_CHECK_DTYPE(B, kShort);
++    // bf16 A / C: converted inside the cooperative GEMM (A in the input Hadamard, C in the output
++    // Hadamard), so they need suh + A_had / svh and skip the GEMV paths below
++    const int io_bf16 = (A.dtype() == at::kBFloat16 ? EXL3_IO_BF16_A : 0)
++                      | (C.dtype() == at::kBFloat16 ? EXL3_IO_BF16_C : 0);
++    if (!(io_bf16 & EXL3_IO_BF16_A)) TORCH_CHECK_DTYPE(A, kHalf);
+     bool c_fp32 = C.dtype() == at::kFloat;
+-    if (!c_fp32) TORCH_CHECK_DTYPE(C, kHalf);
++    if (!c_fp32 && !(io_bf16 & EXL3_IO_BF16_C)) TORCH_CHECK_DTYPE(C, kHalf);
++#if defined(USE_ROCM)
++    TORCH_CHECK(!io_bf16, "exl3_gemm: bfloat16 A/C is not supported on ROCm");
++#endif
++    TORCH_CHECK(!(io_bf16 & EXL3_IO_BF16_A) || (suh && A_had), "exl3_gemm: bfloat16 A needs suh and A_had");
++    TORCH_CHECK(!(io_bf16 & EXL3_IO_BF16_C) || svh, "exl3_gemm: bfloat16 C needs svh");
+ 
+     // Get SU, optionally
+     const half* suh_ptr = (const half*) OPTPTR(suh);
+@@ -222,6 +233,32 @@ int exl3_gemm_gr
+     if (mcg) cb = 1;
+     if (mul1) cb = 2;
+ 
++    // Multi-source: first column of each source after the first. Tiles must not straddle two sources
++    const int num_src = MAX((int) src_n.size(), 1);
++    int4 src = {INT_MAX, INT_MAX, INT_MAX, num_src};
++    int64_t src_gcd = size_n;
++    if (num_src > 1)
++    {
++#if defined(USE_ROCM)
++        TORCH_CHECK(false, "exl3_gemm_multi is not supported on ROCm");
++#endif
++        TORCH_CHECK(num_src <= 4, "exl3_gemm_multi: at most 4 sources");
++        TORCH_CHECK(suh && A_had && svh, "exl3_gemm_multi: needs suh, A_had and svh");
++        TORCH_CHECK(suh->numel() == (int64_t) num_src * size_k, "exl3_gemm_multi: suh must hold k entries per source");
++        TORCH_CHECK(A_had->numel() >= (int64_t) num_src * size_m * size_k, "exl3_gemm_multi: A_had must hold m * k per source");
++        int64_t end = 0;
++        for (int i = 0; i < num_src; ++i)
++        {
++            TORCH_CHECK(src_n[i] > 0 && src_n[i] % 128 == 0, "exl3_gemm_multi: source widths must be multiples of 128");
++            if (i) (&src.x)[i - 1] = (int) end;
++            end += src_n[i];
++            src_gcd = std::gcd(src_gcd, end);
++        }
++        TORCH_CHECK(end == size_n, "exl3_gemm_multi: source widths must sum to n");
++        TORCH_CHECK(force_shape_idx <= 0, "exl3_gemm_multi: forced shapes are not supported");
++    }
++    const bool tile_only = io_bf16 || num_src > 1;   // the GEMV paths take one fp16 source
++
+     // No rows or no output columns: nothing to compute. Empty reduction (k = 0): the product is zero
+     if (!size_m || !size_n) return 0;
+     if (!size_k)
+@@ -233,7 +270,7 @@ int exl3_gemm_gr
+ #if defined(USE_ROCM)
+     // RDNA: m = 1..8 take the multi-row fdot2 GEMV (rocm/quant/exl3_gemv_multirow_rdna.cu), in and out of graph
+     // capture, ahead of every other path. Half-integer rates go as the pseudo width EXL3_HALF_BITS(K)
+-    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 8
++    if (force_shape_idx <= 0 && size_m >= 1 && size_m <= 8
+         && (!half_k || exl3_rocm_half_gemv_enabled()))
+     {
+         if (exl3_gemv_multirow_try_launch
+@@ -249,7 +286,7 @@ int exl3_gemm_gr
+ #endif
+ 
+ #if !defined(USE_ROCM)
+-    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
++    if (force_shape_idx <= 0 && !tile_only &&
+         ((size_m == 1 && exl3_gemv_fp32_first(device, K, size_k, size_n)) ||
+          (size_m >= 2 && size_m <= 4 && K >= 5 && K <= 8)) &&
+         exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+@@ -265,14 +302,14 @@ int exl3_gemm_gr
+     // processed as successive GEMV launches, so this is only sensible for small m (the reconstruct
+     // threshold keeps m <= 144 in practice). Not graph-capturable yet; graphed callers fall through
+     // to the regular kernel.
+-    if (force_shape_idx <= 0 && force_num_sms <= 0 && mul1 && exl3_gemv_int8_enabled())
++    if (force_shape_idx <= 0 && force_num_sms <= 0 && mul1 && !tile_only && exl3_gemv_int8_enabled())
+     {
+         if (exl3_gemv_int8(A, B, C, suh, A_had, svh, stream, graph))
+             return 0;
+     }
+ 
+ #if !defined(USE_ROCM)
+-    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
++    if (force_shape_idx <= 0 && !tile_only &&
+         exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+                                   size_m, size_k, size_n, K, half_k, cb, c_fp32,
+                                   device, stream, graph))
+@@ -297,7 +334,9 @@ int exl3_gemm_gr
+         (void*)& locks,
+         (void*)& suh_ptr,
+         (void*)& A_had_ptr,
+-        (void*)& svh_ptr
++        (void*)& svh_ptr,
++        (void*)& io_bf16,
++        (void*)& src
+     };
+ 
+     auto add_graph_args = [&](void* kernel_ptr)
+@@ -316,7 +355,7 @@ int exl3_gemm_gr
+ 
+     // QTIP-style GEMV path for small m (exl3_gemv_kernel.cuh). Same kernel arguments, so graph
+     // recording is identical; falls through to the regular kernel when the heuristic declines
+-    if (force_shape_idx <= 0 && force_num_sms <= 0)
++    if (force_shape_idx <= 0 && !tile_only)
+     {
+ #if defined(USE_ROCM)
+         // The RDNA GEMV's eager form records no graph sites; under capture its graph form hosts them
+@@ -340,7 +379,7 @@ int exl3_gemm_gr
+             (
+                 kernelArgs, size_m, size_k, size_n, K, half_k, cb, c_fp32,
+                 suh_ptr && A_had_ptr && svh_ptr,
+-                device, stream, &gemv_kernel, false
++                device, stream, &gemv_kernel, false, num_sms
+             ))
+             {
+                 add_graph_args(gemv_kernel);
+@@ -362,10 +401,12 @@ int exl3_gemm_gr
+     }
+ #endif
+ 
+-    bool autotune = force_shape_idx <= 0 && force_num_sms <= 0;
++    bool autotune = force_shape_idx <= 0;
+     if (autotune)
+     {
+         uint64_t autotune_key = gemm_autotune_hash(MAX(size_m, 2), size_k, size_n, K, c_fp32, device, cc, num_sms, cb, half_k);
++        if (num_src > 1)
++            for (int64_t n : src_n) autotune_key = (autotune_key ^ (uint64_t) n) * 1099511628211ull;
+ #if defined(USE_ROCM)
+         autotune_key ^= 0x52444e4157313031ull;   // RDNA grid rules (below) tune separately
+ #endif
+@@ -380,6 +421,7 @@ int exl3_gemm_gr
+         for (int candidate_shape_idx = 1; candidate_shape_idx <= EXL3_GEMM_NUM_SHAPES; ++candidate_shape_idx)
+         {
+             if (!exl3_gemm_shape_compat(candidate_shape_idx, size_m, size_k, size_n, K, half_k)) continue;
++            if (src_gcd % exl3_gemm_tilesize_n_g[candidate_shape_idx]) continue;
+ 
+             fp_exl3_gemm_kernel candidate_kernel = get_gemm_kernel_ptr(K, candidate_shape_idx, c_fp32, cb, half_k);
+             if (!candidate_kernel) continue;
+@@ -487,6 +529,26 @@ int exl3_gemm
+     );
+ }
+ 
++// A @ [B0 | B1 | ..] in one launch, for up to 4 matrices that share A, K and codebook but not suh: B, svh and
++// suh are the per-matrix tensors concatenated along n (suh: one k-long row each), src_n the matrix widths,
++// A_had one A-sized slab per matrix. C is one [m, sum(src_n)] tensor
++int exl3_gemm_multi
++(
++    const at::Tensor& A,
++    const at::Tensor& B,
++    at::Tensor& C,
++    const at::Tensor& suh,
++    const at::Tensor& A_had,
++    const at::Tensor& svh,
++    const std::vector<int64_t>& src_n,
++    bool mcg,
++    bool mul1,
++    int force_num_sms
++)
++{
++    return exl3_gemm_gr(A, B, C, suh, A_had, svh, -1, mcg, mul1, force_num_sms, nullptr, src_n);
++}
++
+ /*
+ EXL3 batched/multi-matrix matmul.
+ 
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm.cuh
+index 4a5eca2d..e29731d6 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm.cuh
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <ATen/Tensor.h>
++#include <vector>
+ #include "../graph.cuh"
+ 
+ int exl3_gemm_gr
+@@ -15,7 +16,22 @@ int exl3_gemm_gr
+     bool mcg,
+     bool mul1,
+     int force_num_sms,
+-    Graph* graph
++    Graph* graph,
++    const std::vector<int64_t>& src_n = {}   // exl3_gemm_multi: widths of the matrices in B
++);
++
++int exl3_gemm_multi
++(
++    const at::Tensor& A,
++    const at::Tensor& B,
++    at::Tensor& C,
++    const at::Tensor& suh,
++    const at::Tensor& A_had,
++    const at::Tensor& svh,
++    const std::vector<int64_t>& src_n,
++    bool mcg,
++    bool mul1,
++    int force_num_sms
+ );
+ 
+ int exl3_gemm
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
+index b0251ffb..7eb8cce0 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_inner.cuh
+@@ -38,6 +38,11 @@ void exl3_gemm_kernel_inner
+     int* __restrict__ locks,
+     const half* post_scale,
+     int size_n_stride = 0,    // full width of B and C when computing a column slice (0: = size_n)
++    bool c_bf16 = false,      // shmem_out_had: final output is bf16 (partial sums stay fp16 in C)
++    // Multi-source B: A holds one transformed slab per source, src_stride halves apart; src.x, y, z are the
++    // first columns of sources 1, 2, 3 (INT_MAX: none)
++    int4 src = {INT_MAX, INT_MAX, INT_MAX, 1},
++    int src_stride = 0,
+     // Calls of up to EXL3_SLOT_ROWS rows, TILESIZE_M 16: slots of EXL3_SLOT_ROWS x TILESIZE_N floats for the
+     // partial sums of blocks sharing a column (null: they hand a running sum from one to the next), and the
+     // slot of this grid's first block
+@@ -135,7 +140,12 @@ void exl3_gemm_kernel_inner
+     int gl_a_stride_m = TILESIZE_M * size_k;
+     const int gl_a_stride_k = TILESIZE_K;
+     const int sh0_a_stride_m = TILESIZE_M * TILESIZE_K;
+-    const half* gl_a_ptr = A + slice_m * gl_a_stride_m + slice0_k * gl_a_stride_k;
++    auto src_slab = [&] (int slice_n)
++    {
++        int n = slice_n * TILESIZE_N;
++        return A + ((n >= src.x) + (n >= src.y) + (n >= src.z)) * src_stride;
++    };
++    const half* gl_a_ptr = src_slab(slice0_n) + slice_m * gl_a_stride_m + slice0_k * gl_a_stride_k;
+     half* sh0_a_ptr = sh_a + (slice0_iters % SH_STAGES) * sh_a_stage_size;
+ 
+     const int load_a_iters = CEIL_DIVIDE(sh0_a_stride_m / 8, EXL3_GEMM_BASE_THREADS);
+@@ -181,7 +191,7 @@ void exl3_gemm_kernel_inner
+         {
+             slice0_k = 0;
+             slice0_n++;
+-            gl_a_ptr = A + slice_m * gl_a_stride_m + slice0_k * gl_a_stride_k;
++            gl_a_ptr = src_slab(slice0_n) + slice_m * gl_a_stride_m + slice0_k * gl_a_stride_k;
+             gl_b_ptr = B + slice0_k * gl_b_stride_k + slice0_n * gl_b_stride_n;
+         }
+         else
+@@ -633,6 +643,11 @@ void exl3_gemm_kernel_inner
+                 float* had_out = gl_c_ptr_32 + row * size_n_stride + col * 128;
+                 had_ff_r_128_inner<false, true>(had_in, had_out, post_scale_c, 0.088388347648f);
+             }
++            else if (c_bf16)
++            {
++                __nv_bfloat16* had_out = (__nv_bfloat16*) gl_c_ptr_16 + row * size_n_stride + col * 128;
++                had_fh_r_128_inner<false, true>(had_in, had_out, post_scale_c, 0.088388347648f);
++            }
+             else
+             {
+                 half* had_out = gl_c_ptr_16 + row * size_n_stride + col * 128;
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
+index 66ec789e..91acaad8 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm_kernel.cuh
+@@ -42,18 +42,32 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
+ 
+     // if (suh)
+     {
+-        int total_warps = size_m * size_k / 128;
++        int src_warps = size_m * size_k / 128;
++        int total_warps = src.w * src_warps;
+         int warps_grid = gridDim.x * blockDim.x / 32;
+         int this_warp = threadIdx.x / 32 + blockDim.x / 32 * blockIdx.x;
+ 
+         for(; this_warp < total_warps; this_warp += warps_grid)
+-            had_hf_r_128_inner<true, false>
+-            (
+-                A + this_warp * 128,
+-                A_had + this_warp * 128,
+-                suh + (this_warp * 128) % size_k,
+-                0.088388347648f  // 1/sqrt(128)
+-            );
++        {
++            const half* A_w = A + (this_warp % src_warps) * 128;
++            const half* suh_w = suh + (this_warp / src_warps) * size_k + (this_warp * 128) % size_k;
++            if (io_bf16 & EXL3_IO_BF16_A)
++                had_hf_r_128_inner<true, false>
++                (
++                    (const __nv_bfloat16*) A_w,
++                    A_had + this_warp * 128,
++                    suh_w,
++                    0.088388347648f  // 1/sqrt(128)
++                );
++            else
++                had_hf_r_128_inner<true, false>
++                (
++                    A_w,
++                    A_had + this_warp * 128,
++                    suh_w,
++                    0.088388347648f  // 1/sqrt(128)
++                );
++        }
+ 
+         EXL3_GRID_SYNC();
+         A = A_had;
+@@ -67,7 +81,8 @@ void exl3_gemm_kernel(EXL3_GEMM_ARGS)
+     {
+         exl3_gemm_kernel_inner
+         <bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES, true>
+-        (A_, B, C_, MIN(size_m_, TILESIZE_M), size_k, size_n, locks, svh, 0 EXL3_SLOT_ARGS(0));
++        (A_, B, C_, MIN(size_m_, TILESIZE_M), size_k, size_n, locks, svh, 0,
++         io_bf16 & EXL3_IO_BF16_C, src, size_m * size_k EXL3_SLOT_ARGS(0));
+ 
+         A_ += TILESIZE_M * size_k;
+         if constexpr (c_fp32) C_ = (void*) (((float*) C_) + TILESIZE_M * size_n);
+@@ -265,8 +280,8 @@ void exl3_mgemm_kernel(EXL3_MGEMM_ARGS)
+ 
+                 exl3_gemm_kernel_inner
+                 <bits, half_k, c_fp32, cb, TILESIZE_M, TILESIZE_K, TILESIZE_N, SH_STAGES, FRAG_STAGES, false>
+-                (A_, B, C_, MIN(size_m_, TILESIZE_M), size_k, n_j, locks + lock_offs, nullptr, n_stride_j
+-                 EXL3_SLOT_ARGS(blockIdx.z * gridDim.x));
++                (A_, B, C_, MIN(size_m_, TILESIZE_M), size_k, n_j, locks + lock_offs, nullptr, n_stride_j, false,
++                 int4{INT_MAX, INT_MAX, INT_MAX, 1}, 0 EXL3_SLOT_ARGS(blockIdx.z * gridDim.x));
+             }
+ 
+             A_ += TILESIZE_M * size_k;
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv.cu b/exllamav3/exllamav3_ext/quant/exl3_gemv.cu
+index c27fdf32..156c0ebc 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv.cu
+@@ -105,7 +105,8 @@ bool exl3_gemv_try_launch
+     int device,
+     cudaStream_t stream,
+     void** launched_kernel,
+-    bool force
++    bool force,
++    int max_sms
+ )
+ {
+     // Free integer checks first; the env read (~64 ns) and device queries only run for calls
+@@ -129,6 +130,7 @@ bool exl3_gemv_try_launch
+     // if (cc != CC_AMPERE) return false;
+     int mmode = size_m == 1 ? 0 : 1;
+     int num_sms = DevCtx::instance().get_num_sms(device);
++    if (max_sms > 0) num_sms = MIN(num_sms, max_sms);
+ 
+     // Cooperative launch: grids are capped at full co-residency (cached per kernel), and the
+     // narrow config's co-residency also feeds the shape heuristic
+@@ -251,6 +253,8 @@ void exl3_gemv
+     const half* A_ptr = (const half*) A.data_ptr();
+     const uint16_t* B_ptr = (const uint16_t*) B.data_ptr();
+     void* C_ptr = (void*) C.data_ptr();
++    const int io_bf16 = 0;
++    const int4 src = {INT_MAX, INT_MAX, INT_MAX, 1};
+ 
+     void* kernel_args[] =
+     {
+@@ -263,7 +267,9 @@ void exl3_gemv
+         (void*)& locks,
+         (void*)& suh_ptr,
+         (void*)& A_had_ptr,
+-        (void*)& svh_ptr
++        (void*)& svh_ptr,
++        (void*)& io_bf16,
++        (void*)& src
+     };
+ 
+     bool ok = exl3_gemv_try_launch
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv.cuh
+index cf096402..8aab1609 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv.cuh
+@@ -9,7 +9,8 @@
+ 
+ // Try to dispatch a GEMM call to the GEMV kernel. Returns false (launching nothing) if the
+ // call is not eligible. On success *launched_kernel receives the kernel pointer for graph
+-// recording. `force` bypasses the shape heuristic but not the hard constraints.
++// recording. `force` bypasses the shape heuristic but not the hard constraints. max_sms > 0
++// caps the SMs the cooperative grid may occupy.
+ bool exl3_gemv_try_launch
+ (
+     void** kernel_args,
+@@ -24,7 +25,8 @@ bool exl3_gemv_try_launch
+     int device,
+     cudaStream_t stream,
+     void** launched_kernel,
+-    bool force
++    bool force,
++    int max_sms = 0
+ );
+ 
+ // Kernel instances for the half-integer bitrates (comp_units/exl3_gemv_half_inst.cu)
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
+index 3d0a079f..10cba309 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_kernel_map.cuh
+@@ -2,6 +2,7 @@
+ 
+ #include <cuda_fp16.h>
+ #include <stdint.h>
++#include <limits.h>
+ #include "../arch.cuh"
+ 
+ // Shape table and kernel instance lists for the EXL3 GEMM (exl3_gemm_kernel.cuh), shared by both
+@@ -49,7 +50,10 @@ void exl3_gemm_check_smem(int shape_idx, int bits, bool half_k, const char* who)
+     int* __restrict__ locks, \
+     const half* __restrict__ suh, \
+     half* __restrict__ A_had, \
+-    const half* __restrict__ svh
++    const half* __restrict__ svh, \
++    const int io_bf16,  /* EXL3_IO_BF16_A | EXL3_IO_BF16_C: A / C are bf16 (exl3_gemm_kernel only) */ \
++    const int4 src      /* B's columns come from src.w matrices with their own suh (exl3_gemm_kernel only): \
++                           x, y, z = first column of matrix 1, 2, 3 (INT_MAX: none) */
+ 
+ #define EXL3_MGEMM_ARGS \
+     const half* __restrict__  A, \
+@@ -75,6 +79,8 @@ void exl3_gemm_check_smem(int shape_idx, int bits, bool half_k, const char* who)
+     const int* __restrict__ had_src_list, \
+     const int num_had_src
+ 
++#define EXL3_IO_BF16_A 1
++#define EXL3_IO_BF16_C 2
+ typedef void (*fp_exl3_gemm_kernel) (EXL3_GEMM_ARGS);
+ typedef void (*fp_exl3_mgemm_kernel) (EXL3_MGEMM_ARGS);
+ 
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cu b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cu
+index f3d543b4..c6d513e3 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cu
+@@ -161,7 +161,8 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int
+         return;
+     }
+ #if !defined(USE_ROCM)
+-    if (!sh_ready_ev && slots == 1 && moe_coop_wide_mode() < 0 && moe_coop_ksplit_env() <= 0 &&
++    const bool native_io = !(p.x_bf16 || p.sel_i32 || p.rw_f32 || p.out_bf16);
++    if (native_io && !sh_ready_ev && slots == 1 && moe_coop_wide_mode() < 0 && moe_coop_ksplit_env() <= 0 &&
+         exl3_moe_coop_fp32_try_launch(p, K_gu, K_d, cb, device, stream))
+     {
+         return;
+@@ -287,7 +288,8 @@ MoeCoopParams exl3_moe_coop_prepare
+     TORCH_CHECK_DTYPE(had_u, kHalf);
+     TORCH_CHECK_DTYPE(act_out, kHalf);
+     TORCH_CHECK_DTYPE(d_out, kFloat);
+-    TORCH_CHECK_DTYPE(out, kFloat);
++    p.out_bf16 = out.scalar_type() == at::kBFloat16;
++    if (!p.out_bf16) TORCH_CHECK_DTYPE(out, kFloat);
+     p.gu_f32 = gu_u.scalar_type() == at::kFloat;
+     if (!p.gu_f32) TORCH_CHECK_DTYPE(gu_u, kHalf);
+     TORCH_CHECK(gu_g.scalar_type() == gu_u.scalar_type(), "exl3_moe_coop: gate/up scratch dtype mismatch");
+@@ -374,6 +376,12 @@ void exl3_moe_coop_run
+ 
+     // Per-call checks kept to what can actually vary between calls
+     TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1, "exl3_moe_coop: x must be (bsz, H) with unit column stride");
++    p.x_bf16 = x.scalar_type() == at::kBFloat16;
++    p.sel_i32 = sel.scalar_type() == at::kInt;
++    p.rw_f32 = rw.scalar_type() == at::kFloat;
++    if (!p.x_bf16) TORCH_CHECK_DTYPE(x, kHalf);
++    if (!p.sel_i32) TORCH_CHECK_DTYPE(sel, kLong);
++    if (!p.rw_f32) TORCH_CHECK_DTYPE(rw, kHalf);
+     p.x = (const half*) x.data_ptr();
+     p.x_stride = (int) x.stride(0);
+     p.bsz = (int) x.size(0);
+@@ -393,6 +401,7 @@ void exl3_moe_coop_run
+     }
+     else
+         p.sh_gate_w = nullptr;
++    TORCH_CHECK(!(p.x_bf16 && p.sh_gate_w), "exl3_moe_coop: the shared expert gate needs float16 x");
+     exl3_moe_coop_launch(p, K_gu, K_d, cb, device, stream, sh_ready_ev);
+ }
+ 
+@@ -428,9 +437,6 @@ void exl3_moe_coop
+     const c10::optional<at::Tensor>& sh_gate_w
+ )
+ {
+-    TORCH_CHECK_DTYPE(x, kHalf);
+-    TORCH_CHECK_DTYPE(sel, kLong);
+-    TORCH_CHECK_DTYPE(rw, kHalf);
+     TORCH_CHECK(sel.is_contiguous() && rw.is_contiguous(), "exl3_moe_coop: sel/rw must be contiguous");
+     TORCH_CHECK(sel.sizes() == rw.sizes() && sel.dim() == 2 && sel.size(0) == x.size(0), "exl3_moe_coop: sel/rw must be (bsz, topk)");
+     if (sh_out)
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+index d90f5974..9da6644c 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop.cuh
+@@ -22,10 +22,13 @@
+ struct MoeCoopParams
+ {
+     // Inputs
+-    const half* x;              // (bsz, H), row stride x_stride
++    const half* x;              // (bsz, H), row stride x_stride; bf16 if x_bf16
+     int x_stride;
+-    const int64_t* sel;         // (bsz, topk) global expert indices
+-    const half* rw;             // (bsz, topk) routing weights
++    const int64_t* sel;         // (bsz, topk) global expert indices; int32 if sel_i32
++    const half* rw;             // (bsz, topk) routing weights; float if rw_f32
++    bool x_bf16;
++    bool sel_i32;
++    bool rw_f32;
+     int bsz;
+     int topk;
+     int H;                      // x width (the experts' input width before padding)
+@@ -71,8 +74,9 @@ struct MoeCoopParams
+     int sh_gate_n;              // shared gate weight length (checked against H per call)
+ 
+     // Output
+-    float* out;                 // (bsz, H_out), row stride out_stride
++    float* out;                 // (bsz, H_out), row stride out_stride; bf16 if out_bf16
+     int out_stride;
++    bool out_bf16;
+ 
+     // Shared expert (nullable): out += gate * sh_out, gate = sigmoid(x . sh_gate_w) or 1
+     const float* sh_out;        // (bsz, H), row stride H
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_dp4a.cu b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_dp4a.cu
+index f59d326c..863e27ca 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_dp4a.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_dp4a.cu
+@@ -95,16 +95,8 @@ __device__ __forceinline__ float mul1_w_fp32(uint32_t w)
+ __device__ __forceinline__ void rotate_chunk_f32(const MoeCoopParams& p, int row, const half* suh, int c, float* dst, int lane)
+ {
+     const int col = c * 128 + lane * 4;
+-    const half* xr = p.x + (size_t) row * p.x_stride;
+-    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+-    if (col + 3 < p.H)
+-        load_h4(xr + col, v0, v1, v2, v3);
+-    else
+-    {
+-        if (col + 0 < p.H) v0 = __half2float(xr[col + 0]);
+-        if (col + 1 < p.H) v1 = __half2float(xr[col + 1]);
+-        if (col + 2 < p.H) v2 = __half2float(xr[col + 2]);
+-    }
++    float v0, v1, v2, v3;
++    load_x4(p, row, col, v0, v1, v2, v3);
+     scale_h4(suh + col, v0, v1, v2, v3);
+     had128(v0, v1, v2, v3, lane);
+     *((float4*) (dst + col)) = make_float4(v0, v1, v2, v3);
+@@ -966,15 +958,7 @@ void exl3_moe_coop_dp4a_b_kernel(const MoeCoopParams p)
+                 if (col + 2 < p.H) o2 += gv * sh[2];
+                 if (col + 3 < p.H) o3 += gv * sh[3];
+             }
+-            float* dst = p.out + (size_t) row * p.out_stride + col;
+-            if (col + 3 < p.H_out)
+-                *((float4*) dst) = make_float4(o0, o1, o2, o3);
+-            else
+-            {
+-                if (col + 0 < p.H_out) dst[0] = o0;
+-                if (col + 1 < p.H_out) dst[1] = o1;
+-                if (col + 2 < p.H_out) dst[2] = o2;
+-            }
++            store_out4(p, row, col, o0, o1, o2, o3);
+         }
+         __syncthreads();
+     }
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+index 7f287931..6dd39f4c 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_coop_kernel.cuh
+@@ -218,6 +218,72 @@ __device__ __forceinline__ void store_h4(half* p, float v0, float v1, float v2,
+     *((uint2*) p) = u;
+ }
+ 
++// x[row, col..col + 3], zero past H
++__device__ __forceinline__ void load_x4(const MoeCoopParams& p, int row, int col, float& v0, float& v1, float& v2, float& v3)
++{
++    const size_t i = (size_t) row * p.x_stride + col;
++    if (p.x_bf16)
++    {
++        const __nv_bfloat16* xr = ((const __nv_bfloat16*) p.x) + i;
++        if (col + 3 < p.H)
++        {
++            const uint2 u = *((const uint2*) xr);
++            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++            v0 = a.x; v1 = a.y; v2 = b.x; v3 = b.y;
++            return;
++        }
++        v0 = col + 0 < p.H ? __bfloat162float(xr[0]) : 0.0f;
++        v1 = col + 1 < p.H ? __bfloat162float(xr[1]) : 0.0f;
++        v2 = col + 2 < p.H ? __bfloat162float(xr[2]) : 0.0f;
++        v3 = 0.0f;
++        return;
++    }
++    const half* xr = p.x + i;
++    if (col + 3 < p.H)
++    {
++        load_h4(xr, v0, v1, v2, v3);
++        return;
++    }
++    v0 = col + 0 < p.H ? __half2float(xr[0]) : 0.0f;
++    v1 = col + 1 < p.H ? __half2float(xr[1]) : 0.0f;
++    v2 = col + 2 < p.H ? __half2float(xr[2]) : 0.0f;
++    v3 = 0.0f;
++}
++
++// out[row, col..col + 3], trimmed to H_out
++__device__ __forceinline__ void store_out4(const MoeCoopParams& p, int row, int col, float o0, float o1, float o2, float o3)
++{
++    const size_t i = (size_t) row * p.out_stride + col;
++    if (p.out_bf16)
++    {
++        __nv_bfloat16* dst = ((__nv_bfloat16*) p.out) + i;
++        if (col + 3 < p.H_out)
++        {
++            __nv_bfloat162 a = __floats2bfloat162_rn(o0, o1);
++            __nv_bfloat162 b = __floats2bfloat162_rn(o2, o3);
++            uint2 u;
++            u.x = *reinterpret_cast<uint32_t*>(&a);
++            u.y = *reinterpret_cast<uint32_t*>(&b);
++            *((uint2*) dst) = u;
++            return;
++        }
++        if (col + 0 < p.H_out) dst[0] = __float2bfloat16_rn(o0);
++        if (col + 1 < p.H_out) dst[1] = __float2bfloat16_rn(o1);
++        if (col + 2 < p.H_out) dst[2] = __float2bfloat16_rn(o2);
++        return;
++    }
++    float* dst = p.out + i;
++    if (col + 3 < p.H_out)
++        *((float4*) dst) = make_float4(o0, o1, o2, o3);
++    else
++    {
++        if (col + 0 < p.H_out) dst[0] = o0;
++        if (col + 1 < p.H_out) dst[1] = o1;
++        if (col + 2 < p.H_out) dst[2] = o2;
++    }
++}
++
+ __device__ __forceinline__ void scale_h4(const half* p, float& v0, float& v1, float& v2, float& v3)
+ {
+     float s0, s1, s2, s3;
+@@ -244,8 +310,8 @@ __device__ __forceinline__ SlotInfo slot_info(const MoeCoopParams& p, int s)
+ {
+     SlotInfo si;
+     si.row = s / p.topk;
+-    int64_t e = p.sel[s];
+-    si.w = __half2float(p.rw[s]);
++    int64_t e = p.sel_i32 ? ((const int*) p.sel)[s] : p.sel[s];
++    si.w = p.rw_f32 ? ((const float*) p.rw)[s] : __half2float(p.rw[s]);
+     bool ok = si.w != 0.0f;
+     if (p.min_expert >= 0)
+     {
+@@ -693,15 +759,7 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
+         if (col + 2 < p.H) o2 = gv * sh[2];
+         if (col + 3 < p.H) o3 = gv * sh[3];
+     }
+-    float* dst = p.out + (size_t) row * p.out_stride + col;
+-    if (col + 3 < p.H_out)
+-        *((float4*) dst) = make_float4(o0, o1, o2, o3);
+-    else
+-    {
+-        if (col + 0 < p.H_out) dst[0] = o0;
+-        if (col + 1 < p.H_out) dst[1] = o1;
+-        if (col + 2 < p.H_out) dst[2] = o2;
+-    }
++    store_out4(p, row, col, o0, o1, o2, o3);
+ }
+ 
+ // Write empty token rows (rows with 0 active slots on this rank) across Kernel B's grid.
+@@ -726,16 +784,8 @@ __device__ __forceinline__ void write_empty_rows_grid(const MoeCoopParams& p, in
+ __device__ __forceinline__ void rotate_chunk(const MoeCoopParams& p, int row, const half* suh, int c, half* dst, int lane)
+ {
+     const int col = c * 128 + lane * 4;
+-    const half* xr = p.x + (size_t) row * p.x_stride;
+-    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+-    if (col + 3 < p.H)
+-        load_h4(xr + col, v0, v1, v2, v3);
+-    else
+-    {
+-        if (col + 0 < p.H) v0 = __half2float(xr[col + 0]);
+-        if (col + 1 < p.H) v1 = __half2float(xr[col + 1]);
+-        if (col + 2 < p.H) v2 = __half2float(xr[col + 2]);
+-    }
++    float v0, v1, v2, v3;
++    load_x4(p, row, col, v0, v1, v2, v3);
+     scale_h4(suh + col, v0, v1, v2, v3);
+     had128(v0, v1, v2, v3, lane);
+     store_h4(dst + col, v0, v1, v2, v3);
+@@ -1051,15 +1101,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+                 if (col + 3 < p.H) o3 += gv * sh[3];
+             }
+ 
+-            float* dst = p.out + (size_t) row * p.out_stride + col;
+-            if (col + 3 < p.H_out)
+-                *((float4*) dst) = make_float4(o0, o1, o2, o3);
+-            else
+-            {
+-                if (col + 0 < p.H_out) dst[0] = o0;
+-                if (col + 1 < p.H_out) dst[1] = o1;
+-                if (col + 2 < p.H_out) dst[2] = o2;
+-            }
++            store_out4(p, row, col, o0, o1, o2, o3);
+         }
+         __syncthreads();
+     }
+diff --git a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+index 65a30f9b..b871f83e 100644
+--- a/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
++++ b/exllamav3/exllamav3_ext/quant/hadamard_inner.cuh
+@@ -1,5 +1,7 @@
+ #pragma once
+ #include "../compat.cuh"
++#include <type_traits>
++#include "../util.cuh"
+ 
+ #define ACT_SILU 0
+ #define ACT_GELU 1
+@@ -174,11 +176,22 @@ __device__ inline half2 shuffle_had_h2x32(half2 v, int lane_id)
+ 
+ // Half vector, half scales
+ 
+-template <bool pre_scale, bool post_scale>
++__device__ __forceinline__ half4 had_load_h4(const half* p, int t)
++{
++    return ((const half4*) p)[t];
++}
++
++__device__ __forceinline__ half4 had_load_h4(const __nv_bfloat16* p, int t)
++{
++    const bfloat164 b = ((const bfloat164*) p)[t];
++    return half4(__float22half2_rn(__bfloat1622float2(b.x)), __float22half2_rn(__bfloat1622float2(b.y)));
++}
++
++template <bool pre_scale, bool post_scale, typename T_in = half>
+ inline __device__
+ void had_hf_r_128_inner
+ (
+-    const half* __restrict__ input_ptr,
++    const T_in* __restrict__ input_ptr,
+     half* __restrict__ output_ptr,
+     const half* __restrict__ scale,
+     const float r_scale
+@@ -187,7 +200,7 @@ void had_hf_r_128_inner
+     int t = threadIdx.x & 31;
+ 
+     // Load
+-    half4 v = ((half4*) input_ptr)[t];
++    half4 v = had_load_h4(input_ptr, t);
+ 
+     // Pre scale
+     if constexpr (pre_scale)
+@@ -294,14 +307,14 @@ void had_ff_r_128_inner
+     ((float4*) output_ptr)[t] = v;
+ }
+ 
+-// Float vector, half scales, half output
++// Float vector, half scales, half (or bf16) output
+ 
+-template <bool pre_scale, bool post_scale>
++template <bool pre_scale, bool post_scale, typename T_out = half>
+ inline __device__
+ void had_fh_r_128_inner
+ (
+     const float* __restrict__ input_ptr,
+-    half* __restrict__ output_ptr,
++    T_out* __restrict__ output_ptr,
+     const half* __restrict__ scale,
+     const float r_scale
+ )
+@@ -343,6 +356,20 @@ void had_fh_r_128_inner
+     v.z *= r_scale;
+     v.w *= r_scale;
+ 
++    if constexpr (std::is_same_v<T_out, __nv_bfloat16>)
++    {
++        if constexpr (post_scale)
++        {
++            half4 scales = ((half4*) scale)[blockIdx.y * 32 + t];
++            v.x *= __low2float(scales.x);
++            v.y *= __high2float(scales.x);
++            v.z *= __low2float(scales.y);
++            v.w *= __high2float(scales.y);
++        }
++        ((bfloat164*) output_ptr)[t] = bfloat164(__floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w));
++        return;
++    }
++
+     half4 o;
+     o.x = __floats2half2_rn(v.x, v.y);
+     o.y = __floats2half2_rn(v.z, v.w);
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemm_inner_rdna.cuh b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemm_inner_rdna.cuh
+index 10e81d25..583e99c3 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemm_inner_rdna.cuh
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemm_inner_rdna.cuh
+@@ -78,7 +78,10 @@ void exl3_gemm_kernel_inner
+     const int size_n,
+     int* __restrict__ locks,
+     const half* post_scale,
+-    int size_n_stride = 0     // full width of B and C when computing a column slice (0: = size_n)
++    int size_n_stride = 0,    // full width of B and C when computing a column slice (0: = size_n)
++    bool c_bf16 = false,      // unsupported on RDNA (exl3_gemm rejects bf16 C)
++    int4 src = {},            // unsupported on RDNA (exl3_gemm_multi rejects)
++    int src_stride = 0
+ )
+ {
+     // Sliced mode (exl3_mgemm): B and C rows are size_n_stride wide while this call
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.cu
+index 6bf605e7..44fa7a51 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_rdna.cu
+@@ -385,7 +385,8 @@ bool exl3_gemv_try_launch
+     int device,
+     cudaStream_t stream,
+     void** launched_kernel,
+-    bool force
++    bool force,
++    int
+ )
+ {
+     // Pre-warm the graph path's parameter block while we are guaranteed to be

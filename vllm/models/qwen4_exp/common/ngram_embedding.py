@@ -221,6 +221,8 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
             )
         if quant_config is None:
             return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+        if quant_config.get_name() == "exl3":
+            return Qwen4ExpPLEExl3EmbeddingMethod()
         if isinstance(quant_config, ModelOptQuantConfigBase):
             if quant_config.is_layer_excluded(prefix):
                 return Qwen4ExpPLEUnquantizedEmbeddingMethod()
@@ -596,6 +598,76 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     ) -> torch.Tensor:
         del layer
         # The lookup already decoded the rows to the activation dtype.
+        return embeddings.to(output_dtype)
+
+
+class Qwen4ExpPLEExl3EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
+    """EXL3 PLE table: one trellis row per (n-gram, head), packed int16 words.
+
+    Rows stay packed on the host or disk; `decode_rows` dequantizes only the
+    staged rows on the GPU, adding each head's bias.
+    """
+
+    # Bits per element of the qfn n-gram table; the loader checks the width.
+    bits = 6
+
+    def create_weights(
+        self,
+        layer: Qwen4ExpPLEEmbedding,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        if input_size_per_partition % 16:
+            raise ValueError(
+                "EXL3 PLE embedding dimension must be divisible by 16, "
+                f"got {input_size_per_partition}"
+            )
+        # One scale word, then `bits` bits per element.
+        width = 1 + input_size_per_partition * self.bits // 16
+        data = layer.allocate_embedding_weight(
+            sum(output_partition_sizes), width, torch.int16
+        )
+        parameter = ModelWeightParameter(
+            data=data,
+            input_dim=1,
+            output_dim=0,
+            weight_loader=extra_weight_attrs.get("weight_loader"),
+        )
+        layer.register_embedding_weight("weight", parameter, data)
+
+    def lookup_dtype(self, layer: nn.Module) -> torch.dtype:
+        return layer.params_dtype
+
+    def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError("EXL3 PLE rows are decoded from staged host rows")
+
+    def lookup_from_pinned(self, layer, ids, output) -> None:
+        raise NotImplementedError("EXL3 PLE rows are decoded from staged host rows")
+
+    def decode_rows(
+        self,
+        packed: torch.Tensor,
+        head_bias: torch.Tensor,
+        heads: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        """Decode `packed` [U, words] into `output` [U, dim] with its heads' bias."""
+        import exllamav3_ext
+
+        exllamav3_ext.ngram_dequant(packed, self.bits, heads, head_bias, output, False)
+
+    def dequantize(
+        self,
+        layer: nn.Module,
+        embeddings: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        del layer
         return embeddings.to(output_dtype)
 
 

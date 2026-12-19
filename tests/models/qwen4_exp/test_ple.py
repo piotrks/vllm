@@ -1261,6 +1261,8 @@ def _make_ple_from_checkpoint(
     load: bool = True,
     reader: str = "auto",
     overlap: bool = False,
+    quant_config=None,
+    embed_dim: int = 64,
 ) -> Qwen4ExpNGramEmbedding:
     """Build a two-head PLE embedding and load `path` through file-backed views.
 
@@ -1306,11 +1308,12 @@ def _make_ple_from_checkpoint(
     with torch.device(device):
         module = Qwen4ExpNGramEmbedding(
             config,
-            64,
+            embed_dim,
             0,
             8,
             data_parallel_rank=0,
             prefix="t",
+            quant_config=quant_config,
             params_dtype=torch.bfloat16,
         )
     if load:

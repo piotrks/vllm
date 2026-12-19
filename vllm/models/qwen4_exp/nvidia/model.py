@@ -199,7 +199,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         if self.defer_shared_add:
             assert self.shared_expert is not None
             self._shared_stream = (
-                None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
+                aux_stream()
+                if self.experts._quant_method.allows_shared_experts_stream
+                and not envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
+                else None
             )
             self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
         if self.replicate_shared_expert and not self.is_sequence_parallel:
