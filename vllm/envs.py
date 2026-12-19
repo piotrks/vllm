@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
+    VLLM_PP_BALANCE_DECODES: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
     VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = "fork"
@@ -992,6 +993,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decide to disable it when they needed.
     "VLLM_XPU_PP_MICROBATCH": lambda: bool(
         int(os.getenv("VLLM_XPU_PP_MICROBATCH", "1"))
+    ),
+    # Spread async decodes evenly over the pipeline-parallel batches in flight.
+    # 0 keeps the batches that the arrival order made.
+    "VLLM_PP_BALANCE_DECODES": lambda: bool(
+        int(os.getenv("VLLM_PP_BALANCE_DECODES", "1"))
     ),
     # When True, GroupCoordinator constructs its CPU/device subgroups via
     # ``torch.distributed.split_group(backend=...)``
