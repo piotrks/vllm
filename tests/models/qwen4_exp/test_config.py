@@ -29,6 +29,7 @@ from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForConditionalGeneration,
 )
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+from vllm.models.qwen4_exp.nvidia.mtp import Qwen4ExpMTP
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
@@ -528,3 +529,15 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+def test_mtp_top_tokens_use_the_local_argmax() -> None:
+    logits = torch.tensor([[0.0, 2.0, 1.0], [3.0, 0.0, 1.0]])
+    model = SimpleNamespace(
+        lm_head=object(),
+        logits_processor=SimpleNamespace(
+            get_top_tokens=lambda head, hidden_states: hidden_states.argmax(-1)
+        ),
+    )
+    tokens = Qwen4ExpMTP.get_top_tokens(model, logits, spec_step_idx=1)
+    assert tokens.tolist() == [1, 0]

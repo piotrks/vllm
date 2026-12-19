@@ -514,6 +514,11 @@ class Qwen4ExpMTP(
         )
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def get_top_tokens(
+        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+    ) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
     @classmethod
     def is_unused_checkpoint_weight(cls, name: str) -> bool:
         # lm_head and embed_tokens are shared from the target model.
