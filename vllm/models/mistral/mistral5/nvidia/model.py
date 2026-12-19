@@ -137,6 +137,17 @@ def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
     return ((bits >> 23) & 0xFF).to(torch.uint8)
 
 
+def check_scale_bytes(name: str, scale_bytes: torch.Tensor) -> None:
+    """Reject the two scale bytes no kernel here can apply as a power of two:
+    Marlin flushes byte 0 to zero, and byte 255 is NaN."""
+    low, high = torch.aminmax(scale_bytes)
+    if low.item() == 0 or high.item() == 255:
+        raise ValueError(
+            f"{name} has block scale bytes from {low.item()} to {high.item()}, "
+            "expected 1 to 254. The checkpoint is damaged or not a Mistral 5 release."
+        )
+
+
 def quantize_weight_to_mxfp8(
     weight: torch.Tensor, scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -733,6 +744,8 @@ def prepare_mistral5_weights(
             continue
         layer, _, leaf = mapped_name.rpartition(".")
         if layer not in mxfp8_layers:
+            if leaf == "weight_scale" and tensor.dtype == torch.uint8:
+                check_scale_bytes(mapped_name, tensor)
             yield mapped_name, tensor
         elif layer not in pending:
             # The loader may reuse the tensor's memory once it yields the next one.
@@ -742,6 +755,7 @@ def prepare_mistral5_weights(
             qweight, qscale = quantize_weight_to_mxfp8(
                 pair["weight"], pair["qscale_weight"]
             )
+            check_scale_bytes(f"{layer}.qscale_weight", qscale)
             yield f"{layer}.weight", qweight
             yield f"{layer}.weight_scale", qscale
 

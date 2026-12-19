@@ -1052,6 +1052,17 @@ def test_prepare_mistral5_weights_pairs_weights_with_scales():
         dict(prepare_mistral5_weights(root, packed, stream[:1], lambda n: n))
 
 
+def test_scale_bytes_outside_the_kernels_range_stop_the_load() -> None:
+    from vllm.models.mistral.mistral5.nvidia.model import check_scale_bytes
+
+    good = torch.tensor([1, 61, 126, 254], dtype=torch.uint8)
+    check_scale_bytes("layers.3.experts.7.w1.weight_scale", good)
+    for bad in (0, 255):
+        scales = torch.cat([good, torch.tensor([bad], dtype=torch.uint8)])
+        with pytest.raises(ValueError, match=rf"experts\.7.* {bad}\b"):
+            check_scale_bytes("layers.3.experts.7.w1.weight_scale", scales)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 @pytest.mark.parametrize(
     ("capability", "backend"),
