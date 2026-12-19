@@ -11,7 +11,9 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
     VllmTritonJitKernel,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops.native_e4m3 import has_native_e4m3
 
 
 class PackSeqTritonKernel(VllmTritonJitKernel["PackSeqTritonKernel.CompileKey"]):
@@ -187,14 +189,30 @@ def pack_seq_triton(
         packed: [B, Lmax, ...] — packed tensor.
 
     """
-    is_uint8 = x.dtype == torch.uint8
-    if is_uint8:
-        assert isinstance(pad_value, int) and 0 <= pad_value <= 255, (
-            f"uint8 pack requires an integer pad in [0, 255], got {pad_value!r}"
+    emulate_fp8 = (
+        x.dtype == torch.float8_e4m3fn
+        and current_platform.is_cuda()
+        and not has_native_e4m3()
+    )
+    orig_dtype = x.dtype
+    if emulate_fp8:
+        x = x.view(torch.uint8)
+        # On SM80 Triton lacks native fp8e4nv; pack raw bytes via uint8.
+        pad_constexpr = (
+            int(pad_value)
+            if isinstance(pad_value, int) and 0 <= pad_value <= 255
+            else 0
         )
-        pad_constexpr: int | float = int(pad_value)
+        is_uint8 = True
     else:
-        pad_constexpr = float(pad_value)
+        is_uint8 = x.dtype == torch.uint8
+        if is_uint8:
+            assert isinstance(pad_value, int) and 0 <= pad_value <= 255, (
+                f"uint8 pack requires an integer pad in [0, 255], got {pad_value!r}"
+            )
+            pad_constexpr: int | float = int(pad_value)
+        else:
+            pad_constexpr = float(pad_value)
 
     # Handle multi-dimensional input by reshaping to (N, -1)
     original_shape = x.shape
@@ -225,6 +243,8 @@ def pack_seq_triton(
         block_d=block_d,
     )
 
+    if emulate_fp8:
+        out = out.view(orig_dtype)
     if len(original_shape) > 2:
         out = out.reshape((B, Lmax) + original_shape[1:])
 

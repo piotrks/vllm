@@ -52,6 +52,7 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fp8_gather_bf16,
     triton_sparse_mqa_fwd,
+    warm_up_kv_splits,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -101,6 +102,10 @@ _ROWS_PER_PREFILL_QUERY = 256
 # 65..128 heads).
 _HOPPER_SMALL_HEAD_ROWS_PER_QUERY = 160
 _HOPPER_ROWS_PER_64HEAD_TILE = 560
+
+
+_WARMED_UP_SPLITS: set[tuple[int, int]] = set()
+"""The (heads, top-k) whose kernels a profile run already compiled here."""
 
 
 def _rows_per_prefill_query(num_heads: int) -> int:
@@ -225,7 +230,7 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major in (9, 10)
+        return capability.major in (8, 9, 10)
 
     @classmethod
     def is_sparse(cls) -> bool:
@@ -469,6 +474,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 "times the DCP size"
             )
         self.is_fp8 = kv_cache_dtype == "fp8_ds_mla"
+        self.warms_up_splits = False
         sm100_kernels = (
             _sm100_sparse_mqa_kernels()
             if current_platform.is_cuda()
@@ -490,6 +496,9 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 self.dequantize_rows = triton_sparse_mqa_fp8_gather_bf16
             vllm_config = get_current_vllm_config()
             self.prefill_kernel = bf16_kernel
+            self.warms_up_splits = (
+                sm100_kernels is None and vllm_config.kernel_config.enable_jit_warmup
+            )
             workspace_rows = _prefill_workspace_rows(vllm_config)
             self.workspace_spec = (
                 (workspace_rows, 1, 2 * _HEAD_SIZE),
@@ -572,6 +581,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("SPARSE_MQA supports no fused output quant")
         if attn_metadata is None:
+            if self.warms_up_splits:
+                self._warm_up_splits(query, cast("Any", layer).topk_indices_buffer)
             return output.fill_(0)
         num_tokens = attn_metadata.num_actual_tokens
         query, output = query[:num_tokens], output[:num_tokens]
@@ -642,6 +653,21 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 output[chunk.tokens],
             )
         return output
+
+    def _warm_up_splits(
+        self, query: torch.Tensor, topk_indices_buffer: torch.Tensor
+    ) -> None:
+        """Compile both kernels for every KV split count in the profile run: the
+        warm-up steps reach only the counts of their own token counts."""
+        index_topk = topk_indices_buffer.shape[1]
+        key = (query.shape[1], index_topk)
+        if key in _WARMED_UP_SPLITS:
+            return
+        _WARMED_UP_SPLITS.add(key)
+        (workspace,) = current_workspace_manager().get_simultaneous(self.workspace_spec)
+        fp8_row = query.new_zeros((1, 1, FP8_ROW_BYTES), dtype=torch.uint8)
+        warm_up_kv_splits(query[:1], fp8_row, index_topk, is_fp8=True)
+        warm_up_kv_splits(query[:1], workspace[:1], index_topk, is_fp8=False)
 
     def _forward_dcp(
         self,

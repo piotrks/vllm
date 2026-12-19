@@ -635,10 +635,12 @@ def _humming_lacks_activation(
         return False
     if activation_key == kMxfp4Dynamic:
         return not current_platform.has_device_capability(100)
-    return (
-        activation_key == kMxfp8Dynamic
-        and activation_override_is_set
-        and current_platform.is_device_capability_family(90)
+    return activation_key == kMxfp8Dynamic and (
+        current_platform.is_device_capability_family(80)
+        or (
+            activation_override_is_set
+            and current_platform.is_device_capability_family(90)
+        )
     )
 
 

@@ -1566,7 +1566,11 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
-        if current_platform.is_cuda() and not has_deep_gemm():
+        if (
+            current_platform.is_cuda()
+            and current_platform.has_device_capability(90)
+            and not has_deep_gemm()
+        ):
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
                 "the current vLLM environment."
@@ -1577,11 +1581,21 @@ class SparseAttnIndexer(CustomOp):
                 _PACK_SEQ_TRITON_KERNEL,
                 _UNPACK_SEQ_TRITON_KERNEL,
             )
+            from vllm.v1.attention.ops.native_e4m3 import has_native_e4m3
 
-            pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
+            emulate_fp8 = (
+                not use_fp4_cache
+                and current_platform.is_cuda()
+                and not has_native_e4m3()
+            )
+            pack_dtype = (
+                torch.uint8
+                if (use_fp4_cache or emulate_fp8)
+                else current_platform.fp8_dtype()
+            )
             _PACK_SEQ_TRITON_KERNEL.register_warmup(
                 dtype=pack_dtype,
-                pad_value=0 if use_fp4_cache else -float("inf"),
+                pad_value=0 if (use_fp4_cache or emulate_fp8) else -float("inf"),
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
