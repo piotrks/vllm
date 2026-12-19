@@ -995,6 +995,36 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
     assert draft_model_config.max_model_len == 128_000
 
 
+def test_mistral5_mtp_shortcut_reads_the_residual_before_attention():
+    """The fused CUDA norm adds the attention output into `residual` in place."""
+    from vllm.models.mistral.mistral5.nvidia.moe import MistralLatentMoE
+    from vllm.models.mistral.mistral5.nvidia.mtp import Mistral5MTPDecoderLayer
+
+    class _InPlaceNorm(torch.nn.Module):
+        def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+            return x.clone() if residual is None else (x, residual.add_(x))
+
+    class _RoutedInput(MistralLatentMoE):
+        def __init__(self) -> None:
+            torch.nn.Module.__init__(self)
+            self.shortcut_norm = torch.nn.Identity()
+
+        def forward(self, shared_in, routed_in, shortcut_in):
+            return routed_in, torch.zeros_like(routed_in)
+
+    layer = Mistral5MTPDecoderLayer.__new__(Mistral5MTPDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.input_layernorm = layer.post_attention_layernorm = _InPlaceNorm()
+    layer.self_attn = torch.nn.Identity()
+    layer.has_shortcut = True
+    layer.mlp = _RoutedInput()
+
+    routed_in, residual = layer(torch.ones(2, 4), None)
+
+    assert torch.equal(routed_in, torch.ones(2, 4))
+    assert torch.equal(residual, torch.full((2, 4), 2.0))
+
+
 @pytest.mark.parametrize(
     ("make_params", "mxfp8_linears"),
     [(_mistral5_nano_params, True), (_mistral5_flash_params, False)],

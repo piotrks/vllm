@@ -170,7 +170,8 @@ class Mistral5MTPDecoderLayer(nn.Module):
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
-        shortcut_in = residual if self.has_shortcut else None
+        # `post_attention_layernorm` may update `residual` in place.
+        shortcut_in = residual.clone() if self.has_shortcut else None
         attn_out = self.self_attn(normed_attn)
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
@@ -389,6 +390,9 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")
