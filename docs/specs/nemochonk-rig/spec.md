@@ -2,15 +2,16 @@
 
 Goal: run NemoChonk Nano 95B as one vLLM service on 2x RTX 3090 + 2x RTX 4090, faster per agent turn than today's servers with 1, 2 and 4 coding agents.
 
-Status 2026-12-19: research done, slices 1a and 1b written and checked on CPU, nothing run on a GPU. Slice 1c (GPU window) is next.
+Status 2026-12-19: slice 1 done, PASS on the 3090 (118 s, 0 Xid). Slice 2 is written and checked on CPU; its first GPU window is next.
 
 Labels: **read** = read in code, **calc** = calculated from shapes, **measured**, **guess**. Paths are relative to this worktree; `M` = `vllm/models/mistral/mistral5/nvidia`.
 
 ## Fixed decisions
 
 - Weights: Mistral's release unchanged (MXFP4 experts, MXFP8 dense, BF16 rest). Build for no other format.
-- Expert activations: BF16. Try FP8 activations on the 4090s only if slice 1 timings call for it.
-- One service, no MPS. Owner's preferred layout: TP2 x PP2, stage 0 = the 3090 pair, stage 1 = the 4090 pair.
+- Experts: Humming, set with `--moe-backend humming`; Marlin stays selectable. BF16 activations.
+- Dense: Marlin MXFP8 weights with BF16 activations. The release was trained at MXFP8 (model README, line 408) and `qscale_weight` holds the scales for it, so the 2.7% rounding below is intended.
+- One service, no MPS. Layout: TP2 x PP2, stage 0 = GPUs 0+3 (3090s), stage 1 = GPUs 1+2 (4090s), PCI bus order, 20 blocks each.
 - End state: one build that also runs qfn AutoRound and qfn EXL3. So gate NemoChonk behaviour by model or quant, never by card alone, and take shared topics from `rig/main` unchanged.
 - Fallback if the 3090 misses the pass line: EXL3. That is the coordinator's call; don't start it.
 
@@ -43,6 +44,21 @@ Question: do the experts and the dense MXFP8 path give right numbers, fast enoug
    Verify (concept): each result is compared bit for bit and names both cards
    Check: allreduce.py exits non-zero on a mismatch or an unexpected card name
 ```
+
+### Result (1 run, 2026-12-19)
+
+**Measured**, `~/.cache/vllm-nemochonk/results.jsonl`, `run.sh`, n=1:
+
+| What | Humming | Marlin |
+|---|---:|---:|
+| 3090 expert layer `half`, 3 rows | 87 us | 100 us |
+| 3090 expert layer `half`, 6 rows | 160 us | 171 us |
+| 3090 expert layer `half`, 512 rows | 1614 us | 2179 us |
+
+- Numbers: both kernels right on both card types, largest error 0.42%. Dense reads back identical. Both kernels catch the corrupted scale.
+- Per 3090 stage: dense 2.04 ms, sums 0.95 ms (3 rows) and 1.36 ms (6 rows). 6 KB pinned sum: 13.0 us on GPUs 0+3, 9.0 us on 1+2.
+- Expert time allowed with these inputs ("rest" is still the 2.0 ms guess): 4 agents 532 us PASS; 2 agents 217 us PASS; 1 agent at 4.0 s 354 us PASS; 1 agent at 2.4 s 52 us FAIL (goal only).
+- TP2 x PP2 saves 3.33 ms (3 rows) and 4.27 ms (6 rows) per pass against PP4, so it is the layout. Merged sums would add ~0.27 ms.
 
 On CPU: reference decode, scale maths, `-1` against the reference itself, `passline.py` on made-up rows, imports. The rest needs the GPU window.
 
@@ -100,9 +116,9 @@ Timing: replay a CUDA graph between CUDA events after warm-up, like `time_graph`
 
 ### Block scales
 
-- Release: one scale per 1x32 block along the input. Experts: `weight` U8 `[N, K/2]`, `weight_scale` U8 `[N, K/32]`, value `2^(byte - 127)`. Dense: BF16 `weight` + F32 `qscale_weight` `[N, K/32]`; the loader turns them into FP8 + a scale byte. The released dense `weight` is not rounded to FP8 yet: **measured** on layer 12, the loader's rounding changes it by 2.7% (relative norm). BF16 dense would keep the released values.
+- Release: one scale per 1x32 block along the input. Experts: `weight` U8 `[N, K/2]`, `weight_scale` U8 `[N, K/32]`, value `2^(byte - 127)`. Dense: BF16 `weight` + F32 `qscale_weight` `[N, K/32]`; the loader turns them into FP8 + a scale byte. The released dense `weight` is not rounded to FP8 yet: **measured** on layer 12, the loader's rounding changes it by 2.7% (relative norm). That is intended, see Fixed decisions.
 - Marlin shifts the scale byte into the BF16 exponent (`csrc/quantization/marlin/dequant.h:507`, **read**): exact for bytes 1-254, byte 0 becomes 0.
-- **Measured** on the sample: dense scales are all powers of two; other dense layers are unchecked. **Measured** on the full release (coordinator): all 29,696 expert scale tensors have bytes 61-126, none is 0 or 255. The loader still must fail on 0 or 255 (slice 2).
+- **Measured** on the sample: all 112 dense `qscale_weight` tensors of the release are exact powers of two, exponent bytes 56-121. **Measured** on the full release (coordinator): all 29,696 expert scale tensors have bytes 61-126, none is 0 or 255. The loader stops on 0 or 255 (`check_scale_bytes`, `M/model.py`).
 - Humming takes bytes and weights as they are (`Mxfp4WeightSchema`, group size 32, **read**).
 
 ### Calling the kernels
@@ -125,7 +141,7 @@ Dense MXFP8: `prepare_mxfp8_layer_for_marlin` and `apply_mxfp8_marlin_linear`, `
 
 Environment traps:
 
-- Interpreter: `/home/piotrks/workspace/vllm/.venv/bin/python` (3.14, no pip). The worktree has no compiled kernels, so start each script with:
+- Interpreter: `/home/piotrks/workspace/vllm/.venv/bin/python` (3.14, no pip). Slice 1 scripts add the compiled kernels with:
   ```python
   sys.path[:0] = ["/home/piotrks/workspace/vllm-nemochonk", os.path.expanduser("~/.cache/vllm-nemochonk/site")]
   import vllm
@@ -133,7 +149,8 @@ Environment traps:
   ```
 - The `site` folder holds Humming 0.1.21.post1, the version this base wants; the venv has 0.1.20.
 - With this set-up the Marlin, Humming and pinned all-reduce modules import on CPU (**measured**). Whether the older compiled kernels match this base on a GPU shows in the numeric check.
-- `vllm/models/mistral/mistral5/nvidia/model.py` does not import with this set-up (no flash attention extension), so `layer.py` repeats the loader's MXFP8 maths.
+- That set-up cannot import `M/model.py`: the worktree's own `vllm_flash_attn` folder hides the compiled one. So `layer.py` repeats the loader's MXFP8 maths.
+- From slice 2 on: git-ignored links from the worktree to the `.abi3.so` files of `~/workspace/vllm`, made by `link_compiled_kernels` in `guard.sh`. Then `PYTHONPATH=<worktree>:~/.cache/vllm-nemochonk/site` is enough for every process.
 
 ### Two-card sums
 
@@ -215,35 +232,59 @@ benchmarks/nemochonk/run.sh ~/.cache/vllm-nemochonk/results.jsonl
 |---|---|---|
 | 1a | Reference, scale check and `passline.py` on CPU (done) | cases -1 (against the reference) and +3 on made-up rows |
 | 1b | `layer.py`, `allreduce.py`, `run.sh` (done on CPU) | imports and `--help` on CPU; the rest in the GPU window |
-| 1c | GPU window | `passline.py` prints kernel, layout, PASS or FAIL |
-| 2 | Skeleton: full model on the chosen layout, no drafts, answers one request right | a short answer at temperature 0 is correct; a load with scale byte 0 fails |
+| 1c | GPU window (done, PASS) | `passline.py` prints kernel, layout, PASS or FAIL |
+| 2 | Skeleton: full model on the chosen layout, no drafts, answers one request right (ready for the GPU) | a short answer at temperature 0 is correct; a load with scale byte 0 fails |
 | 3 | 4 chats: pinned sums, even batches, merged sums if they pay | seconds per turn at 1, 2, 4 agents, no drafts |
 | 4 | Drafts on 2 stages | same replies as without drafts, then seconds per turn |
 | 5 | qfn topics from `rig/main` on this base | both qfn quants match their current speed and answers |
 
 The full release is on disk, read-only: `/media/piotrks/d1tb/models/NemoChonk-Nano-95B-A7B-Preview` (59 GiB).
 
-### Slice 2: what stops the model on these cards
+### Slice 2: full model, one right answer
 
-- `vllm/models/mistral/mistral5/quant_config.py:40` demands sm_90. PR #16 lowers the matching gate to 80.
-- Kernel choice: Marlin ranks ahead of Humming except on sm_90 (`quantization/utils/humming/priority.py:11`). Force the winner with `moe_backend`. PR #16 forces Humming on sm_80; it ran on an A100.
-- The sparse attention cache uses native FP8, which sm_86 lacks: `M/indexer.py:280`, `M/sparse_mqa_fp8_cache.py:61`, `M/sparse_mqa_triton.py`.
-- Index scoring uses DeepGEMM, which needs Hopper or newer (`vllm/utils/deep_gemm.py:166`), so all 4 cards need a replacement.
-- Capability checks default to device 0 (`vllm/platforms/interface.py:560`). With a 3090 first, the 4090s take the sm_86 path too. Correct, maybe slower.
-- Cache block size counts the whole model plus draft, not the stage (`M/indexer.py:492`). Check that stage 0 boots.
-- Expected memory, 20/20 blocks, 400k tokens: ~16-17 GiB per 3090, ~18-19 GiB per 4090 (**calc**).
+```
++1 The whole model on the 4 cards -> a right answer
+   Verify (concept): one short question at temperature 0 gets the right number and the reply ends by itself
+   Check: boot.sh exits 0 and prints "answer: RIGHT"
++2 Cards without FP8 hardware -> the same numbers as a plain reference
+   Verify (concept): software FP8, cache write, sparse attention and index scores match a float calculation
+   Check: test_sm80_sm89_emul.py, test_sm80_mqa_logits.py; parts run on CPU, all of it through test_gpu.sh
+-1 A damaged checkpoint -> the model must NOT load
+   Verify (concept): a block scale byte of 0 or 255 stops the load and names the tensor
+   Check: test_mistral5.py -k scale_bytes
+-2 A qfn model -> must NOT change
+   Verify (concept): same layer classes, quantization methods and kernels as before the port
+   Check: classes.py <qfn AutoRound> in both trees, diff is empty (EXL3 is not on this base yet: slice 5)
+-3 Live server still on the cards, or a GPU error -> must NOT start or keep running
+   Verify (concept): the script refuses above 1 GiB in use, and stops its own processes on the first Xid
+   Check: boot.sh exits 75 with the live server up; exits 1 with a planted Xid line, nothing left running
+```
 
-Reuse from PR #16 (Apache-2.0, keep the credit), diff at `~/.cache/vllm-nemochonk/pr16/pr16.diff`. It targets `mistral_large5`; the files map to `mistral5`:
+**Port:** PR #16 of mistral/Mistral5-NemoChonk-Preview by Sifr-Dev (Apache-2.0), head `b788075`. lesj0610/vllm #182 changes fewer lines, but its index scoring needs a FlashInfer part that is not released.
 
-| PR file | Use |
+What was in the way, and the fix:
+
+| Obstacle | Fix |
 |---|---|
-| `fp8_e4m3fn_emul.py` | software FP8 |
-| `sm80_mqa_logits.py` | index scoring without DeepGEMM |
-| `sparse_mqa_triton.py`, `sparse_mqa_fp8_cache.py`, `indexer.py`, `sparse_attn_indexer.py`, `deep_gemm.py`, `ops/common.py` | wiring for the two above |
-| `oracle/mxfp4.py`, `mxfp4_routed_experts.py` | gates, no FP8 activations on sm_80 |
-| `test_sm80_mqa_logits.py`, `test_sm80_sm89_emul.py` | tests |
+| minimum card sm_90 | `quant_config.py`: 80 |
+| sparse attention cache uses FP8 hardware, missing on sm_86 | `M/fp8_e4m3fn_emul.py`: FP8 in software |
+| index scoring uses DeepGEMM, sm_90 and up | `M/sm80_mqa_logits.py`: a Triton scorer. DeepGEMM stays required from sm_90 up |
+| Marlin ranks ahead of Humming | start flag `--moe-backend humming`. The PR's automatic switch is left out |
 
-Alternative port to compare before starting: lesj0610/vllm #182.
+- Capability checks look at the first card, a 3090, so the 4090s take the software FP8 path too. Correct, maybe slower.
+- **Measured** on CPU, all 4 ranks built without memory: 13.34 GiB of weights each, 20 blocks, 14 MoE, 4 sparse attention layers per stage.
+- `classes.py` lists classes and kernels of any model without a GPU. Use it for every later port.
+- The compiled kernels of `~/workspace/vllm` should do; nothing is built. **Guess** until the first boot.
+
+First GPU window, in this order:
+
+```
+benchmarks/nemochonk/test_gpu.sh
+benchmarks/nemochonk/boot.sh
+```
+
+- `test_gpu.sh`: GPU 0 only, hard limit 4 min.
+- `boot.sh`: port 18084 on localhost, 32k context, 4 chats, no CUDA graphs, hard limit 20 min. It stops after 4 min without a new log line or memory change. Log in `~/.cache/vllm-nemochonk/logs/`. Extra arguments go to `vllm serve`: `--moe-backend marlin` for the fallback, `--no-enforce-eager` for graphs.
 
 ### Slice 3
 
@@ -261,7 +302,7 @@ Alternative port to compare before starting: lesj0610/vllm #182.
 - Work only in this worktree. `~/workspace/vllm`, `~/rig-config`, `~/workspace/ninfer` are read-only.
 - The GPU is off limits until the coordinator opens a window. Ask before any download over 1 GB.
 - One commit per topic, subject `[rig] <topic>`, staged by path, ending `Assisted-by: AI`. No push, no GitHub posts.
-- Layout and result tables follow `git -C ~/workspace/vllm show rig/main:RIG.md`. This base has no `RIG.md` yet; slice 2 adds it.
+- Layout and result tables follow `git -C ~/workspace/vllm show rig/main:RIG.md`. This base has its own `RIG.md`.
 - Run Python that reads downloaded files with `python -I`.
 
 ## Open questions
