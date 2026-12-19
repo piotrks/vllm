@@ -59,6 +59,16 @@ def get_quark_ocp_mx_group_size(
     return int(group_size) if group_size is not None else None
 
 
+def get_tp_shard_alignment(
+    quant_config: "QuantizationConfig | None",
+    layer_name: str,
+) -> int | None:
+    """Return the size a TP shard of this linear must be a multiple of, if any."""
+    if (alignment := getattr(quant_config, "tp_shard_alignment", None)) is not None:
+        return alignment(layer_name)
+    return get_quark_ocp_mx_group_size(quant_config, layer_name)
+
+
 def _get_effective_quant_keys(
     quant_config: "QuantizationConfig",
     prefix: str,

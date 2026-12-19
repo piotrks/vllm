@@ -1,0 +1,26 @@
+# Rig-only, step 2 of 2: all vLLM files this branch changes + the exllamav3_ext
+# CUDA extension compiled for sm_86/sm_89 against the image's torch (the
+# prebuilt exllamav3 wheel is cu128/torch 2.9, ABI-incompatible). The image runs
+# AutoRound and EXL3. Step 1 = docker/Dockerfile.rig-qsa. MAX_JOBS caps ninja,
+# run niced when a live server shares the box:
+#   D=$(mktemp -d) && git archive HEAD docker/Dockerfile.rig-exl3 \
+#     $(git diff --name-only v0.35.0 HEAD -- vllm/) | tar -x -C $D && \
+#   git clone https://github.com/turboderp-org/exllamav3 $D/exllamav3 && \
+#   git -C $D/exllamav3 checkout 01194eba && \
+#   git -C $D/exllamav3 apply $PWD/docker/exllamav3-rig.patch && \
+#   nice docker build -f $D/docker/Dockerfile.rig-exl3 -t vllm-rig:NAME $D
+FROM vllm-rig:v0.35.0-hc-argmax
+
+ARG VLLM_DIR=/usr/local/lib/python3.14/dist-packages/vllm
+ARG MAX_JOBS=6
+COPY vllm ${VLLM_DIR}/
+
+# Image ships cusparse/cusolver headers only under nvidia/cu13 (torch's
+# ATen/cuda headers include them).
+COPY exllamav3 /tmp/exl3/
+RUN cd /tmp/exl3 \
+    && CPATH=/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include \
+       TORCH_CUDA_ARCH_LIST="8.6;8.9" MAX_JOBS=${MAX_JOBS} \
+       python3 setup.py build_ext --build-lib /tmp/exl3-out \
+    && cp /tmp/exl3-out/exllamav3_ext*.so /usr/local/lib/python3.14/dist-packages/ \
+    && rm -rf /tmp/exl3 /tmp/exl3-out
