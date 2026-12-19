@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import queue
+import threading
+import time
 import weakref
 from collections import deque
 from types import SimpleNamespace
@@ -10,7 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
-from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds
 
 
 class _ExitWorkerLoop(RuntimeError):
@@ -358,14 +362,141 @@ def test_collective_rpc_poll_discards_stale_without_blocking():
     assert fut.result() == ["ok-0-retry", "ok-1-retry"]
 
 
+class _ResponseQueue(queue.Queue):
+    enqueue = queue.Queue.put
+
+    def readable(self) -> bool:
+        return not self.empty()
+
+    def dequeue(self, timeout: float | None = None) -> Any:
+        try:
+            return self.get(timeout=timeout)
+        except queue.Empty as e:
+            raise TimeoutError from e
+
+
+def _early_draft_executor(monkeypatch, response_mq, send_rpc, timeout_s: int) -> Any:
+    monkeypatch.setenv("VLLM_EARLY_DRAFT_REPLY", "1")
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", str(timeout_s))
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
+    executor.is_failed = False
+    executor.output_rank = 0
+    executor.kv_output_aggregator = executor.ec_output_aggregator = None
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=send_rpc)
+    executor.response_mqs = [response_mq]
+    return executor
+
+
+@pytest.mark.parametrize("copy_fails", [False, True])
+def test_early_draft_reply_overtakes_pending_step_output(monkeypatch, copy_fails):
+    """The drafts for step 2's grammar bitmask must arrive while step 1's tokens
+    are still being copied. Overtaken step replies, or a step's failure, must
+    still reach the step that they belong to."""
+    drafts = DraftTokenIds(["req"], [[1, 2, 3]])
+    copy_done = threading.Event()
+
+    class StepOutput(AsyncModelRunnerOutput):
+        def get_output(self) -> Any:
+            assert copy_done.wait(timeout=30)
+            if copy_fails:
+                raise RuntimeError("copy failed")
+            return "step 1 tokens"
+
+        def get_kv_connector_output(self) -> None:
+            return None
+
+    worker: Any = WorkerProc.__new__(WorkerProc)
+    worker.rank = 0
+    worker.use_async_scheduling = True
+    worker.async_output_queue = queue.Queue()
+    worker.worker_response_mq = response_mq = _ResponseQueue()
+    worker.worker = SimpleNamespace(
+        sample_tokens=lambda grammar_output: StepOutput(),
+        execute_model=lambda scheduler_output: None,
+        take_draft_token_ids=lambda: drafts,
+    )
+    threading.Thread(target=worker.async_output_busy_loop, daemon=True).start()
+    executor = _early_draft_executor(
+        monkeypatch, response_mq, worker._execute_worker_rpc, timeout_s=5
+    )
+
+    step1 = executor.sample_tokens(None, non_block=True)
+    step2 = executor.execute_model(None, non_block=True)
+    assert executor.take_draft_token_ids() == drafts
+    assert not step1.poll()
+
+    # The next drafts reply is read after both step replies.
+    copy_done.set()
+    deadline = time.monotonic() + 30
+    while response_mq.qsize() < 2:
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    assert executor.take_draft_token_ids() == drafts
+    assert step2.poll()
+    if copy_fails:
+        with pytest.raises(RuntimeError, match="copy failed"):
+            step1.result()
+    else:
+        assert step1.result() == "step 1 tokens"
+    assert step2.result() is None
+
+
+def test_late_draft_reply_is_not_taken_as_step_output(monkeypatch):
+    """A drafts reply that arrives after its call timed out can come before an
+    older step's reply; that step must still get its own output."""
+    ok = WorkerProc.ResponseStatus.SUCCESS
+    response_mq = _ResponseQueue()
+    executor = _early_draft_executor(
+        monkeypatch, response_mq, lambda rpc: None, timeout_s=1
+    )
+    polled = executor.sample_tokens(None, non_block=True)
+    waited = executor.collective_rpc(
+        "f", timeout=1, unique_reply_rank=0, non_block=True
+    )
+    with pytest.raises(TimeoutError, match="take_draft_token_ids timed out"):
+        executor.take_draft_token_ids()
+
+    late_drafts = (3, ok, DraftTokenIds(["req"], [[1]]))
+    response_mq.enqueue(late_drafts)
+    response_mq.enqueue((1, ok, "step tokens"))
+    assert polled.poll()
+    assert polled.result() == "step tokens"
+
+    response_mq.enqueue(late_drafts)
+    response_mq.enqueue((2, ok, "f result"))
+    assert waited.result() == "f result"
+
+
+def test_early_draft_call_drops_reply_of_timed_out_step(monkeypatch):
+    """Replies that no call waits for must not pile up."""
+    ok = WorkerProc.ResponseStatus.SUCCESS
+    response_mq = _ResponseQueue()
+    executor = _early_draft_executor(
+        monkeypatch, response_mq, lambda rpc: None, timeout_s=1
+    )
+    with pytest.raises(TimeoutError, match="sample_tokens timed out"):
+        executor.sample_tokens(None, non_block=True).result()
+
+    late_output = _RpcPayload()
+    late_output_ref = weakref.ref(late_output)
+    response_mq.enqueue((1, ok, late_output))
+    del late_output
+    drafts = DraftTokenIds(["req"], [[1]])
+    response_mq.enqueue((2, ok, drafts))
+    assert executor.take_draft_token_ids() == drafts
+    gc.collect()
+    assert late_output_ref() is None
+
+
 def test_collective_rpc_poll_preserves_pending_overflow_read():
     """Verify real MessageQueue preserves a pending overflow socket read across
     non-blocking poll() calls when dequeue(timeout=0.0) consumes the SHM
     overflow marker before the socket payload arrives.
     """
-    import threading
-    import time
-
     from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
     writer = MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=4)

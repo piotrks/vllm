@@ -77,6 +77,9 @@ from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 logger = init_logger(__name__)
 
+# Early draft replies make a worker's main and output threads share one queue.
+_response_lock = threading.Lock()
+
 
 class ExceptionWithKVConnectorOutput(Exception):
     """Carries a worker's KV connector output along with its failure."""
@@ -94,6 +97,7 @@ class FutureWrapper(Future):
         aggregate: Callable = lambda x: x,
         response_ready: Callable[[], bool] | None = None,
         wait_for_response: Callable[[Sized, float], None] | None = None,
+        keep_reply: Callable[[MessageQueue, int, Any], None] = lambda *_: None,
     ):
         self.futures_queue = futures_queue
         self.get_response = get_response
@@ -104,6 +108,8 @@ class FutureWrapper(Future):
         # Spins until get_response() is ready, the given collection is non-empty
         # or time.monotonic() reaches the given deadline.
         self.wait_for_response = wait_for_response
+        # Offers a reply that a later call read first; ignored if not for this call.
+        self.keep_reply = keep_reply
         super().__init__()
         self.futures_queue.appendleft(self)
 
@@ -520,10 +526,17 @@ class MultiprocExecutor(Executor):
         if output_rank is not None:
             response_mqs = (response_mqs[output_rank],)
 
+        # An early reply is returned without collecting the pending earlier calls.
+        overtake = envs.VLLM_EARLY_DRAFT_REPLY and method == "take_draft_token_ids"
+
         # Cache per-rank replies already dequeued by non-blocking poll().
         received: list[tuple[WorkerProc.ResponseStatus, Any] | None] = [None] * len(
             response_mqs
         )
+
+        def keep_reply(mq: MessageQueue, reply_call_id: int, reply: Any) -> None:
+            if reply_call_id == call_id:
+                received[response_mqs.index(mq)] = reply
 
         def response_ready() -> bool:
             for i, mq in enumerate(response_mqs):
@@ -534,7 +547,7 @@ class MultiprocExecutor(Executor):
                         resp_call_id, status, result = mq.dequeue(timeout=0.0)
                     except TimeoutError:
                         break
-                    if resp_call_id < call_id:
+                    if resp_call_id != call_id:
                         continue
                     received[i] = (status, result)
                     break
@@ -572,7 +585,12 @@ class MultiprocExecutor(Executor):
                             raise TimeoutError(
                                 f"RPC call to {method} timed out."
                             ) from e
-                        if resp_call_id < call_id:
+                        if resp_call_id != call_id:
+                            if overtake:
+                                for pending in self.futures_queue:
+                                    pending.keep_reply(
+                                        mq, resp_call_id, (status, result)
+                                    )
                             continue
                         received[i] = (status, result)
                         break
@@ -624,12 +642,16 @@ class MultiprocExecutor(Executor):
                     mq.spin_until_readable(pending, deadline)
                     return
 
+        if overtake:
+            return get_response()
+
         future = FutureWrapper(
             self.futures_queue,
             get_response=get_response,
             aggregate=aggregate,
             response_ready=response_ready,
             wait_for_response=wait_for_response,
+            keep_reply=keep_reply,
         )
 
         return future if non_block else future.result()
@@ -1204,14 +1226,17 @@ class WorkerProc:
         else:
             result = (call_id, WorkerProc.ResponseStatus.SUCCESS, output)
         if (response_mq := self.worker_response_mq) is not None:
-            response_mq.enqueue(result)
+            with _response_lock:
+                response_mq.enqueue(result)
 
     def handle_output(self, output: Any, call_id: int = 0):
         """Handles output from the worker. If async scheduling is enabled,
         it is passed to the async_output_busy_loop thread. Otherwise, it is
         enqueued directly to the worker_response_mq.
         """
-        if self.use_async_scheduling:
+        # Queued drafts would wait for the previous step's token copy.
+        reply_early = envs.VLLM_EARLY_DRAFT_REPLY and isinstance(output, DraftTokenIds)
+        if self.use_async_scheduling and not reply_early:
             self.async_output_queue.put((call_id, output))
         else:
             self.enqueue_output(output, call_id)

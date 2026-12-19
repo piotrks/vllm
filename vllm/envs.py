@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_PP_BALANCE_DECODES: bool = True
+    VLLM_EARLY_DRAFT_REPLY: bool = False
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
     VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = "fork"
@@ -998,6 +999,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 keeps the batches that the arrival order made.
     "VLLM_PP_BALANCE_DECODES": lambda: bool(
         int(os.getenv("VLLM_PP_BALANCE_DECODES", "1"))
+    ),
+    # With structured outputs and speculative decoding, return the draft tokens
+    # for the grammar bitmask without waiting for the previous step's output.
+    # Multiprocessing executor with async scheduling only.
+    "VLLM_EARLY_DRAFT_REPLY": lambda: bool(
+        int(os.getenv("VLLM_EARLY_DRAFT_REPLY", "0"))
     ),
     # When True, GroupCoordinator constructs its CPU/device subgroups via
     # ``torch.distributed.split_group(backend=...)``
@@ -2656,6 +2663,7 @@ def compile_factors() -> dict[str, object]:
     ignored_factors: set[str] = {
         "MAX_JOBS",
         "VLLM_PP_TRANSPORT",
+        "VLLM_EARLY_DRAFT_REPLY",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         # Capture warmup frequency does not change the compiled model.
         "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME",
